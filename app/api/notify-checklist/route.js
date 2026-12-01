@@ -34,9 +34,14 @@ export async function POST(request) {
       minute: '2-digit'
     });
 
+    // The form sheet only tells us how many boxes were ticked, not how many exist.
     const checklistStatus = itemsCount
-      ? `เช็คครบถ้วน (${itemsCount} รายการ)`
+      ? `เช็คแล้ว ${itemsCount} รายการ`
       : statusDetail;
+
+    // Staff type the cash freely ("3,924 บาท"), so keep the digits only.
+    const cashNumber = Number(String(cashAmount ?? '').replace(/[^0-9.]/g, ''));
+    const hasCash = Number.isFinite(cashNumber) && cashNumber > 0;
 
     // Brand v2: plum header, cream body, Thai-first type, no icons.
     const messageContents = {
@@ -94,13 +99,13 @@ export async function POST(request) {
                   { type: 'text', text: checklistStatus || '-', size: 'xs', weight: 'bold', color: BRAND.plum, align: 'end', flex: 6, wrap: true }
                 ]
               },
-              ...(cashAmount ? [
+              ...(hasCash ? [
                 {
                   type: 'box',
                   layout: 'horizontal',
                   contents: [
                     { type: 'text', text: 'เงินสดในลิ้นชัก', size: 'xs', color: BRAND.neutral, flex: 4 },
-                    { type: 'text', text: `฿ ${Number(cashAmount).toLocaleString('th-TH')}`, size: 'xs', weight: 'bold', color: BRAND.charcoal, align: 'end', flex: 6 }
+                    { type: 'text', text: `฿ ${cashNumber.toLocaleString('th-TH')}`, size: 'xs', weight: 'bold', color: BRAND.charcoal, align: 'end', flex: 6 }
                   ]
                 }
               ] : []),
@@ -139,7 +144,7 @@ export async function POST(request) {
 
     const message = {
       type: 'flex',
-      altText: `CHECKLIST RECEIVED: ${shiftName} โดย ${staffName}`,
+      altText: `ได้รับเช็คลิสต์: ${shiftName} โดย ${staffName}`,
       contents: messageContents
     };
 

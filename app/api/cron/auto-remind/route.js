@@ -3,7 +3,7 @@ import { supabase } from '../../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
 import { buildKpiReminderText } from '../../../../lib/kpi';
-import { bkkDateStr, bkkHHMM } from '../../../../utils/shiftCatalog';
+import { bkkHHMM } from '../../../../utils/shiftCatalog';
 
 const GROUP_IDS = [
   'C1210c7a0601b5a675060e312efe10bff'
@@ -193,68 +193,21 @@ export async function GET(request) {
     const isForce = searchParams.get('force') === 'true';
 
     // Asia/Bangkok clock, independent of the server timezone
-    const now = new Date();
-    const timeString = bkkHHMM(now);
-    const [hours, minutes] = timeString.split(':').map(Number);
-    const currentTotalMinutes = hours * 60 + minutes;
+    const timeString = bkkHHMM(new Date());
 
-    console.log(`🕒 Cron Check at: ${timeString} (${currentTotalMinutes}) | type: ${queryType}`);
-
-    // If request specifies morning or evening without force, skip (consolidated to single round at 17:30)
-    if ((queryType === 'morning' || queryType === 'evening' || queryType === 'closing') && !isForce) {
-      console.log(`ℹ️ Push reminder '${queryType}' is disabled. System is consolidated to 1 round/day at 17:30.`);
+    // Scheduled reminders are off: every push to the group is billed against the
+    // LINE message quota. Nothing is sent unless someone calls this by hand with
+    // ?force=true (optionally &type=morning|checklist|closing).
+    if (!isForce) {
+      console.log(`ℹ️ Push reminder is disabled (type: ${queryType || 'none'}, ${timeString}). Skipping.`);
       return NextResponse.json({
         success: true,
-        message: `Push reminder '${queryType}' is disabled (consolidated to single daily round at 17:30).`,
+        message: 'Push reminder is disabled to save LINE message quota.',
         skipped: true
       });
     }
 
-    // Determine targetType (Single daily round = 'checklist' at 17:30)
-    let targetType = queryType || 'checklist';
-    if (!queryType && !isForce) {
-      // If called without type parameter, only proceed if within the 17:30 window (17:20 - 17:45)
-      if (hours === 17 && minutes >= 20 && minutes <= 45) {
-        targetType = 'checklist';
-      } else {
-        console.log(`ℹ️ No type specified and outside 17:30 window (${timeString}). Skipping.`);
-        return NextResponse.json({
-          success: true,
-          message: `Outside 17:30 window (${timeString}), skipped.`,
-          skipped: true
-        });
-      }
-    }
-
-    // A. Hostname filtering to prevent duplicate triggers from clone/staging Vercel projects
-    const host = request.headers.get('host') || '';
-    const isProductionHost = host === 'inthehaus-hr.vercel.app';
-    const isLocalhost = host.includes('localhost') || host.includes('127.0.0.1');
-
-    if (targetType && !isProductionHost && !isLocalhost && !isForce) {
-      console.log(`⚠️ Blocked cron request for ${targetType} from non-production host: ${host}`);
-      return NextResponse.json({ success: true, message: `Ignored request from host: ${host}` });
-    }
-
-    // B. Supabase lock to prevent duplicate sends on the same day (Strict single daily reminder)
-    const todayStr = bkkDateStr(now); // YYYY-MM-DD in Thai time
-    const configKey = 'last_cron_daily_reminder';
-
-    if (!isForce) {
-      // Check both global lock and legacy checklist lock
-      const { data: configRows } = await supabase
-        .from('yuzu_config')
-        .select('key, value')
-        .in('key', [configKey, 'last_cron_checklist']);
-
-      const alreadySent = configRows?.some((row) => row.value === todayStr);
-
-      if (alreadySent) {
-        console.log(`⚠️ Daily reminder already sent today (${todayStr}). Skipping.`);
-        return NextResponse.json({ success: true, message: `Already sent today: ${todayStr}`, results: [] });
-      }
-    }
-
+    const targetType = queryType || 'checklist';
     const message = buildFlexMessage(targetType);
     // Monthly team survey: list who has not answered yet (none → nothing extra).
     const kpiText = await buildKpiReminderText(supabase);
@@ -271,16 +224,6 @@ export async function GET(request) {
         }
       })
     );
-
-    // Save last sent date to DB to prevent duplicate runs
-    if (!isForce) {
-      await supabase
-        .from('yuzu_config')
-        .upsert([
-          { key: configKey, value: todayStr, updated_at: new Date().toISOString() },
-          { key: 'last_cron_checklist', value: todayStr, updated_at: new Date().toISOString() }
-        ], { onConflict: 'key' });
-    }
 
     return NextResponse.json({ success: true, sent: targetType, time: timeString, results });
   } catch (error) {
