@@ -1,6 +1,8 @@
 import { format, startOfWeek, addDays, isSameDay } from "date-fns";
 import { th } from "date-fns/locale";
 import { getEffectiveDailyRoster } from "../../utils/roster_logic";
+import { shiftColorClasses } from "../../utils/shiftCatalog";
+import { leaveTypeTh, plainText } from "../admin/roster/_components/rosterHelpers";
 
 export default function TeamSchedule({
   employees,
@@ -13,9 +15,11 @@ export default function TeamSchedule({
   const startOfCurrentWeek = startOfWeek(today, { weekStartsOn: 1 }); // Monday start
   const weekDays = Array.from({ length: 7 }).map((_, i) => addDays(startOfCurrentWeek, i));
 
+  // One entry per day; an employee can have several items (split / OT slots).
+  // schedules = employee_schedules map, Sunday = 0 (template fallback).
   const weeklyRoster = weekDays.map((date) => ({
     date,
-    roster: getEffectiveDailyRoster(employees, schedules, overrides, shifts, date)
+    roster: getEffectiveDailyRoster(employees, schedules, overrides, shifts, format(date, "yyyy-MM-dd"))
   }));
 
   const getPositionOrder = (position) => {
@@ -34,143 +38,133 @@ export default function TeamSchedule({
   });
 
   return (
-    <div className="space-y-4">
-      <div className="bg-rams-panel border border-rams-rule rounded-sm overflow-hidden shadow-none">
-        {/* Header */}
-        <div className="p-4 border-b border-rams-rule-light bg-rams-bg/30 flex justify-between items-center">
-          <div>
-            <span className="text-[10px] font-mono font-bold uppercase tracking-widest text-rams-ink">
-              TEAM ROSTER MATRIX · ตารางงานทีม
-            </span>
-          </div>
-          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-rams-ink bg-rams-panel px-2 py-0.5 rounded-sm border border-rams-rule-light">
-            {format(startOfCurrentWeek, "d MMM", { locale: th })} -{" "}
-            {format(addDays(startOfCurrentWeek, 6), "d MMM yyyy", { locale: th })}
-          </div>
-        </div>
+    <section className="bg-cream border border-rule" aria-labelledby="team-schedule-title">
+      {/* Section header */}
+      <div className="px-4 py-3 border-b border-rule flex flex-wrap items-baseline justify-between gap-x-3">
+        <h2 id="team-schedule-title" className="font-head text-xl text-charcoal">ตารางทีม</h2>
+        <span className="text-sm text-neutral">
+          {format(startOfCurrentWeek, "d MMM", { locale: th })} – {format(addDays(startOfCurrentWeek, 6), "d MMM yyyy", { locale: th })}
+        </span>
+      </div>
 
-        {/* Matrix Table */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse font-mono">
-            <thead>
-              <tr className="bg-rams-bg/60 border-b border-rams-rule-light text-rams-ink-muted">
-                <th className="p-3 min-w-[130px] font-bold uppercase tracking-wider sticky left-0 z-10 bg-rams-bg/95 border-r border-rams-rule-light">
-                  พนักงาน (STAFF)
-                </th>
-                {weekDays.map((day) => (
+      {/* Matrix: sticky first column, horizontal scroll */}
+      <div className="overflow-x-auto custom-scrollbar">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="border-b border-rule">
+              <th scope="col" className="px-3 py-2 min-w-[7.5rem] sticky left-0 z-10 bg-paper-2 border-r border-rule text-sm font-semibold text-neutral">
+                พนักงาน
+              </th>
+              {weekDays.map((day) => {
+                const isTodayCol = isSameDay(day, today);
+                return (
                   <th
                     key={day.toString()}
-                    className={`p-2.5 min-w-[100px] text-center border-r border-rams-rule-light ${
-                      isSameDay(day, today) ? "bg-rams-orange/10 text-rams-orange font-bold" : ""
+                    scope="col"
+                    aria-current={isTodayCol ? "date" : undefined}
+                    className={`px-2 py-2 min-w-[7rem] text-center border-r border-rule last:border-r-0 font-normal ${
+                      isTodayCol ? "bg-charcoal text-cream" : "bg-paper-2 text-charcoal"
                     }`}
                   >
-                    <div className="text-[9px] uppercase">{format(day, "EEE", { locale: th })}</div>
-                    <div className="text-sm font-bold mt-0.5">{format(day, "d")}</div>
+                    <span className="block text-sm">{format(day, "EEE", { locale: th })}</span>
+                    <span className="block font-num text-base">{format(day, "d")}</span>
                   </th>
-                ))}
-              </tr>
-            </thead>
+                );
+              })}
+            </tr>
+          </thead>
 
-            <tbody className="divide-y divide-rams-rule-light">
-              {sortedEmployees.map((emp) => (
-                <tr key={emp.id} className="hover:bg-rams-bg/30 transition-colors">
-                  <td className="p-3 sticky left-0 z-10 bg-rams-panel border-r border-rams-rule-light font-sans">
-                    <div className="font-bold text-xs text-rams-ink">{emp.nickname || emp.name}</div>
-                    <div className="text-[9px] font-mono text-rams-ink-muted uppercase">{emp.position}</div>
-                  </td>
-                  {weekDays.map((day) => {
-                    const dayStr = format(day, "yyyy-MM-dd");
-                    const dayData = weeklyRoster.find((d) => isSameDay(d.date, day));
-                    const shift = dayData?.roster?.find((r) => String(r.employee.id) === String(emp.id));
-                    const empLeave = leaveRequests.find(
-                      (l) => String(l.employee_id) === String(emp.id) && l.leave_date === dayStr
-                    );
-
-                    return (
-                      <td
-                        key={day.toString()}
-                        className={`p-2 text-center border-r border-rams-rule-light ${
-                          isSameDay(day, today) ? "bg-rams-orange/5" : ""
-                        }`}
-                      >
-                        {empLeave && empLeave.status === "approved" ? (
-                          <div className="rounded-sm p-1 text-[9px] font-bold border border-rams-green/30 bg-rams-green/10 text-rams-green uppercase">
-                            <div>{empLeave.leave_type === "sick" ? "SICK" : empLeave.leave_type === "business" ? "BIZ" : "VAC"}</div>
-                            {empLeave.replacement_employee && (
-                              <div className="text-[8px] text-rams-ink-muted mt-0.5 truncate font-sans">
-                                แทน: {empLeave.replacement_employee.nickname || empLeave.replacement_employee.name}
-                              </div>
-                            )}
-                          </div>
-                        ) : shift ? (
-                          <div className={`rounded-sm p-1.5 border ${getShiftColorClass(shift.shift_name)}`}>
-                            <div className="truncate max-w-[85px] mx-auto font-bold text-[10px]">
-                              {shift.shift_name}
-                            </div>
-                            <div className="text-[9px] font-mono text-rams-ink-muted mt-0.5">
-                              {(shift.start_time || "").slice(0, 5)}-{(shift.end_time || "").slice(0, 5)}
-                            </div>
-                            {empLeave && empLeave.status === "pending" && (
-                              <div className="text-[8px] text-rams-amber mt-1 bg-rams-amber/10 py-0.5 rounded-sm border border-rams-amber/20 uppercase font-bold">
-                                REQ LEAVE
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-rams-ink-muted text-[10px]">-</span>
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-
-            <tfoot>
-              <tr className="border-t-2 border-rams-rule bg-rams-bg/60 font-mono">
-                <td className="p-3 sticky left-0 z-10 bg-rams-bg/95 border-r border-rams-rule-light text-[10px] font-bold uppercase tracking-wider text-rams-ink">
-                  TOTAL ON DUTY (รวม)
-                </td>
+          <tbody className="divide-y divide-rule">
+            {sortedEmployees.map((emp) => (
+              <tr key={emp.id}>
+                <th scope="row" className="px-3 py-2 sticky left-0 z-10 bg-cream border-r border-rule text-left font-normal align-top">
+                  <span className="block text-base font-semibold text-charcoal">{plainText(emp.nickname || emp.name)}</span>
+                  {emp.position && <span className="block text-xs text-neutral">{emp.position}</span>}
+                </th>
                 {weekDays.map((day) => {
+                  const dayStr = format(day, "yyyy-MM-dd");
                   const dayData = weeklyRoster.find((d) => isSameDay(d.date, day));
-                  const workingCount = (dayData?.roster || []).filter((r) => r.shift_name).length;
+                  const items = (dayData?.roster || []).filter((r) => String(r.employee.id) === String(emp.id));
+                  const workItems = items.filter((r) => !r.is_off);
+                  const noSchedule = items.length > 0 && items.every((r) => r.source === "NONE");
+                  const empLeave = leaveRequests.find(
+                    (l) => String(l.employee_id) === String(emp.id) && l.leave_date === dayStr
+                  );
+
                   return (
-                    <td
-                      key={`total-${day.toString()}`}
-                      className="p-2 text-center text-xs font-bold text-rams-ink border-r border-rams-rule-light"
-                    >
-                      {workingCount > 0 ? `${workingCount}` : "-"}
+                    <td key={day.toString()} className="p-1 border-r border-rule last:border-r-0 align-top">
+                      {empLeave && empLeave.status === "approved" ? (
+                        <div className="px-2 py-1 border border-charcoal bg-cream text-charcoal text-center">
+                          <span className="block text-sm font-semibold">{leaveTypeTh(empLeave.leave_type)}</span>
+                          {empLeave.replacement_employee && (
+                            <span className="block text-xs text-neutral">
+                              แทน: {empLeave.replacement_employee.nickname || empLeave.replacement_employee.name}
+                            </span>
+                          )}
+                        </div>
+                      ) : workItems.length > 0 ? (
+                        <div className="flex flex-col gap-1">
+                          {workItems.map((item, idx) => {
+                            const c = shiftColorClasses(item.color);
+                            const time = item.start_time && item.end_time ? `${item.start_time}–${item.end_time}` : "";
+                            const name = plainText(item.shift_name);
+                            // A slot with no catalog shift is named "กะ HH:MM–HH:MM": show the time once.
+                            const genericName = !!time && /^กะ\s/.test(name) && name.includes(time);
+                            const rest = genericName ? name.replace(`กะ ${time}`, "").trim() : "";
+                            return (
+                              <div key={idx} className={`px-2 py-1 border text-center ${c.bg} ${c.text} ${c.border}`}>
+                                {!genericName && <span className="block text-sm font-semibold break-words">{name}</span>}
+                                {genericName && rest && <span className="block text-sm font-semibold">{rest}</span>}
+                                <span className="block font-num text-xs whitespace-nowrap">{time || "-"}</span>
+                              </div>
+                            );
+                          })}
+                          {empLeave && empLeave.status === "pending" && (
+                            <span className="block px-2 py-0.5 border border-plum text-plum text-xs font-semibold text-center">
+                              ขอลา
+                            </span>
+                          )}
+                        </div>
+                      ) : noSchedule ? (
+                        <div className="px-2 py-1 border border-dashed border-rule text-center text-xs text-neutral">
+                          ยังไม่มีตาราง
+                        </div>
+                      ) : (
+                        <div className="px-2 py-1 border border-rule bg-paper-2 text-center text-sm text-subtle">
+                          หยุด
+                        </div>
+                      )}
                     </td>
                   );
                 })}
               </tr>
-            </tfoot>
-          </table>
-        </div>
+            ))}
+          </tbody>
+
+          <tfoot>
+            <tr className="border-t border-charcoal">
+              <th scope="row" className="px-3 py-2 sticky left-0 z-10 bg-paper-2 border-r border-rule text-left text-sm font-semibold text-charcoal">
+                รวมคนทำงาน
+              </th>
+              {weekDays.map((day) => {
+                const dayData = weeklyRoster.find((d) => isSameDay(d.date, day));
+                // employees with at least one working slot ('OFF' / no-schedule items don't count)
+                const workingCount = new Set(
+                  (dayData?.roster || []).filter((r) => !r.is_off).map((r) => String(r.employee.id))
+                ).size;
+                return (
+                  <td
+                    key={`total-${day.toString()}`}
+                    className="px-2 py-2 bg-paper-2 text-center font-num text-base text-charcoal border-r border-rule last:border-r-0"
+                  >
+                    {workingCount > 0 ? `${workingCount}` : "-"}
+                  </td>
+                );
+              })}
+            </tr>
+          </tfoot>
+        </table>
       </div>
-    </div>
+    </section>
   );
 }
-
-const getShiftColorClass = (shiftName) => {
-  const name = (shiftName || "").toLowerCase();
-
-  if (name.includes("ควบ") || name.toLowerCase().includes("double")) {
-    return "bg-rams-red/10 text-rams-red border-rams-red/30";
-  }
-
-  if (
-    name.includes("ค่ำ") ||
-    name.includes("ดึก") ||
-    name.toLowerCase().includes("night") ||
-    name.toLowerCase().includes("evening")
-  ) {
-    return "bg-rams-ink/10 text-rams-ink border-rams-ink/20";
-  }
-
-  if (name.includes("เช้า") || name.toLowerCase().includes("morning")) {
-    return "bg-rams-orange/10 text-rams-orange border-rams-orange/30";
-  }
-
-  return "bg-rams-amber/10 text-rams-amber border-rams-amber/30";
-};

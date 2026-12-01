@@ -2,6 +2,23 @@ import { searchKnowledge } from './rag.js';
 import { getGenAI, GEMINI_MODELS } from './gemini-client.js';
 import { claudeEnabled } from './claude-genai.js';
 import { YUZU_TOOLS, YUZU_TOOL_HANDLERS } from './yuzuTools.js';
+import { activeShifts, hhmm } from './shiftCatalog.js';
+
+// Active shifts as prompt lines, so a [ROSTER_ACTION] can only name a real shift_id.
+async function shiftCatalogPrompt() {
+    try {
+        const { supabase } = await import('../lib/supabaseClient');
+        const { data, error } = await supabase.from('shifts').select('id, name, start_time, end_time, is_active');
+        if (error) throw error;
+        const list = activeShifts(data || []);
+        if (list.length === 0) return '';
+        return 'กะที่มีในระบบ (details.shift_id ต้องเป็นเลขจากรายการนี้เท่านั้น ถ้าไม่ตรงกะไหนให้ใส่ shift_id เป็น null และระบุ start_time/end_time แทน):\n' +
+            list.map(sh => `- shift_id ${sh.id}: ${sh.name} ${hhmm(sh.start_time)}-${hhmm(sh.end_time)}`).join('\n');
+    } catch (e) {
+        console.error('Shift catalog for prompt failed:', e);
+        return '';
+    }
+}
 
 export async function getGeminiResponse(query, context = "", history = [], userId = "") {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -27,7 +44,7 @@ export async function getGeminiResponse(query, context = "", history = [], userI
 
         // Fetch Dynamic Config for Bosses and Roles
         const { getYuzuConfigs, getEmployeeByLineId } = await import('./memory.js');
-        const configs = await getYuzuConfigs();
+        const [configs, shiftCatalogText] = await Promise.all([getYuzuConfigs(), shiftCatalogPrompt()]);
         const father_uid = configs.father_uid;
         const mother_uid = configs.mother_uid;
 
@@ -166,7 +183,8 @@ Trigger: เมื่อพนักงานพิมพ์ถามวิธ�
 หน้าที่: มือขวาเจ้าของร้าน สรุปงาน เช็คราคา จัดการระบบตารางงาน จัดการคลังสินค้า
  
 [ตารางงาน]: ถ้าพนักงานขอลา/สลับกะ/แก้เวลา → ถามข้อมูลให้ครบก่อน (ใคร วันไหน) แล้วส่ง:
-[ROSTER_ACTION] {"type": "LEAVE/SWAP/CHANGE", "employee_name": "...", "date": "YYYY-MM-DD", "details": {...}}
+[ROSTER_ACTION] {"type": "LEAVE/SWAP/CHANGE", "employee_name": "...", "date": "YYYY-MM-DD", "details": {"shift_id": <เลข shift_id หรือ null>, "start_time": "HH:MM", "end_time": "HH:MM", "note": "..."}}
+${shiftCatalogText}
 ถ้าข้อมูลไม่ครบ ห้ามส่งบล็อกนี้ ให้ถามก่อน
 - ถ้าเจ้านาย (บอส) สั่งให้จัดตารางงาน หรือสร้างตารางอัตโนมัติ (เช่น "จัดตารางสัปดาห์หน้า", "สร้างตารางอัตโนมัติ", "auto roster") → ตอบรับอย่างกระตือรือร้นและส่ง:
 [ROSTER_ACTION] {"type": "AUTO_GENERATE", "target": "NEXT_WEEK"}

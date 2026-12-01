@@ -3,7 +3,14 @@ import { requireAdmin } from '../../../lib/supabaseServer';
 import { supabase } from '../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
-import { format, startOfWeek, endOfWeek, addDays, parseISO } from 'date-fns';
+import { bkkDateStr, resolveSlot, templateDow, toMinutes } from '@/utils/shiftCatalog';
+
+// 'YYYY-MM-DD' + n days, timezone-independent
+function addDaysStr(dateStr, n) {
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
 
 // ✅ Group IDs (กลุ่มหลัก และ กลุ่มแผนกอื่น)
 const GROUP_IDS = [
@@ -20,7 +27,6 @@ export async function POST(request) {
   // Admin-only route: verify the Supabase Auth session sent by adminFetch().
   const auth = await requireAdmin(request);
   if (auth.response) return auth.response;
-  const db = auth.db;
   try {
     let startDateParam, endDateParam;
     try {
@@ -31,13 +37,13 @@ export async function POST(request) {
       // Empty or invalid body, ignore
     }
 
-    const today = new Date();
-    // Monday of current week
-    const weekStart = startDateParam ? parseISO(startDateParam) : startOfWeek(today, { weekStartsOn: 1 });
-    const weekEnd = endDateParam ? parseISO(endDateParam) : addDays(weekStart, 6);
-
-    const startStr = format(weekStart, 'yyyy-MM-dd');
-    const endStr = format(weekEnd, 'yyyy-MM-dd');
+    // Week in Asia/Bangkok: Monday of the current Bangkok week unless given.
+    const isDateStr = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.slice(0, 10));
+    const todayStr = bkkDateStr();
+    const startStr = isDateStr(startDateParam)
+      ? startDateParam.slice(0, 10)
+      : addDaysStr(todayStr, -((templateDow(todayStr) + 6) % 7)); // days since Monday (display week, not a template lookup)
+    const endStr = isDateStr(endDateParam) ? endDateParam.slice(0, 10) : addDaysStr(startStr, 6);
 
     // 1. Fetch Roster Transactions for the selected week
     const { data: schedules, error: queryError } = await supabase
@@ -51,8 +57,7 @@ export async function POST(request) {
         shift_id,
         custom_start_time,
         custom_end_time,
-        employees(name, nickname, position),
-        shifts(name, start_time, end_time)
+        employees(name, nickname, position)
       `)
       .gte('date', startStr)
       .lte('date', endStr)
@@ -62,17 +67,7 @@ export async function POST(request) {
       throw queryError;
     }
 
-    // 2. Publish all drafts in this week
-    const { error: updateError } = await db
-      .from('roster_transactions')
-      .update({ status: 'PUBLISHED' })
-      .gte('date', startStr)
-      .lte('date', endStr)
-      .eq('status', 'DRAFT');
-
-    if (updateError) {
-      console.error("Failed to update Roster drafts status to PUBLISHED:", updateError);
-    }
+    const { data: catalog } = await supabase.from('shifts').select('*');
 
     if (!schedules || schedules.length === 0) {
       return NextResponse.json({ success: false, message: "ไม่พบตารางงานในระบบสำหรับช่วงเวลานี้" });
@@ -84,43 +79,48 @@ export async function POST(request) {
 
     // Initialize days of the week starting from Monday
     for (let i = 0; i < 7; i++) {
-      const d = addDays(weekStart, i);
-      const dateStr = format(d, 'yyyy-MM-dd');
-      weekDates.push(d);
-      rosterByDateStr[dateStr] = [];
+      const dateStr = addDaysStr(startStr, i);
+      weekDates.push(dateStr);
+      rosterByDateStr[dateStr] = new Map();
     }
 
+    // One line per person per day; several working slots are joined.
     schedules.forEach(item => {
       if (item.is_off) return;
+      const day = rosterByDateStr[item.date];
+      if (!day) return;
 
-      const shiftStart = item.custom_start_time?.slice(0, 5) || item.shifts?.start_time?.slice(0, 5) || '';
-      const shiftEnd = item.custom_end_time?.slice(0, 5) || item.shifts?.end_time?.slice(0, 5) || '';
-      const timeStr = shiftStart && shiftEnd ? `${shiftStart}-${shiftEnd}` : shiftStart;
-      
-      const empName = item.employees?.nickname || item.employees?.name || 'พนักงาน';
-      const shiftName = item.shifts?.name || 'Custom';
-      const empPosition = item.employees?.position || '';
-      
-      if (rosterByDateStr[item.date]) {
-        rosterByDateStr[item.date].push({
-          name: empName,
-          shift: shiftName,
-          time: timeStr,
-          position: empPosition
+      const slot = resolveSlot(item, catalog || []);
+      const timeStr = slot.start && slot.end ? `${slot.start}-${slot.end}` : slot.start;
+      const key = String(item.employee_id);
+      if (!day.has(key)) {
+        day.set(key, {
+          name: item.employees?.nickname || item.employees?.name || 'พนักงาน',
+          position: item.employees?.position || '',
+          slots: []
         });
       }
+      day.get(key).slots.push({ start: slot.start, time: timeStr });
     });
 
     const contents = [];
-    const startFmt = format(weekStart, 'dd/MM/yyyy');
-    const endFmt = format(weekEnd, 'dd/MM/yyyy');
+    const fmtDMY = d => `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+    const startFmt = fmtDMY(startStr);
+    const endFmt = fmtDMY(endStr);
 
-    weekDates.forEach(date => {
-      const dateStr = format(date, 'yyyy-MM-dd');
-      const dayIndex = date.getDay();
-      const dayName = daysTitle[dayIndex];
-      const dateLabel = format(date, 'dd/MM');
-      const staffList = rosterByDateStr[dateStr] || [];
+    weekDates.forEach(dateStr => {
+      const dayName = daysTitle[templateDow(dateStr)];
+      const dateLabel = `${dateStr.slice(8, 10)}/${dateStr.slice(5, 7)}`;
+      const staffList = Array.from((rosterByDateStr[dateStr] || new Map()).values()).map(p => ({
+        name: p.name,
+        position: p.position,
+        time: p.slots
+          .slice()
+          .sort((x, y) => (toMinutes(x.start) ?? 99999) - (toMinutes(y.start) ?? 99999))
+          .map(x => x.time)
+          .filter(Boolean)
+          .join(', ')
+      }));
 
       // Sort staffList by position rank (Owner -> Cooking -> Bar & Floor -> Others)
       const getPositionOrder = (position) => {

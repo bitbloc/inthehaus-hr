@@ -3,6 +3,7 @@ import { supabase } from '../../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
 import { buildKpiReminderText } from '../../../../lib/kpi';
+import { bkkDateStr, bkkHHMM } from '../../../../utils/shiftCatalog';
 
 const GROUP_IDS = [
   'C1210c7a0601b5a675060e312efe10bff'
@@ -191,13 +192,11 @@ export async function GET(request) {
     const queryType = searchParams.get('type');
     const isForce = searchParams.get('force') === 'true';
 
+    // Asia/Bangkok clock, independent of the server timezone
     const now = new Date();
-    const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const thaiTime = new Date(utc + (3600000 * 7));
-    const currentTotalMinutes = thaiTime.getHours() * 60 + thaiTime.getMinutes();
-    const hours = thaiTime.getHours();
-    const minutes = thaiTime.getMinutes();
-    const timeString = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+    const timeString = bkkHHMM(now);
+    const [hours, minutes] = timeString.split(':').map(Number);
+    const currentTotalMinutes = hours * 60 + minutes;
 
     console.log(`🕒 Cron Check at: ${timeString} (${currentTotalMinutes}) | type: ${queryType}`);
 
@@ -238,7 +237,7 @@ export async function GET(request) {
     }
 
     // B. Supabase lock to prevent duplicate sends on the same day (Strict single daily reminder)
-    const todayStr = thaiTime.toISOString().split('T')[0]; // YYYY-MM-DD in Thai time
+    const todayStr = bkkDateStr(now); // YYYY-MM-DD in Thai time
     const configKey = 'last_cron_daily_reminder';
 
     if (!isForce) {

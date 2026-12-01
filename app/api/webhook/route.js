@@ -137,10 +137,12 @@ export async function POST(request) {
             // 2. HR Wrap Attendance Summary (local helper)
             else if (text === 'hr_wrap' || text === 'hrwrap' || text === 'summary') {
               const { supabase } = await import('../../../lib/supabaseClient');
-              const { format, differenceInMinutes, addHours } = await import('date-fns');
-              const START_OF_DAY_UTC = new Date();
-              START_OF_DAY_UTC.setHours(0, 0, 0, 0);
-              
+              const { differenceInMinutes } = await import('date-fns');
+              const { bkkDateStr, bkkHHMM, effectiveDaySlots, primarySlot, templateDow, templateRowFor } = await import('../../../utils/shiftCatalog');
+              // Today in Asia/Bangkok; window starts at Bangkok midnight.
+              const todayDateStr = bkkDateStr();
+              const START_OF_DAY_UTC = new Date(`${todayDateStr}T00:00:00+07:00`);
+
               const { data: logs, error } = await supabase
                 .from('attendance_logs')
                 .select('*, employees(id, name, position)')
@@ -154,28 +156,22 @@ export async function POST(request) {
                 return;
               }
 
-              // Fetch today's roster transactions for shift time comparison
-              const todayDateStr = format(addHours(new Date(), 7), 'yyyy-MM-dd');
-              const todayDayOfWeek = addHours(new Date(), 7).getDay();
-              const { data: rosterTxs } = await supabase
-                .from('roster_transactions')
-                .select('*, shifts(name, start_time, end_time)')
-                .eq('date', todayDateStr);
-              const { data: weeklyScheds } = await supabase
-                .from('employee_schedules')
-                .select('*, shifts(name, start_time, end_time)')
-                .eq('day_of_week', todayDayOfWeek);
+              // Today's schedule per person: roster rows (any status) → weekly template (Sunday = 0)
+              const [{ data: rosterTxs }, { data: weeklyScheds }, { data: catalog }] = await Promise.all([
+                supabase.from('roster_transactions').select('*').eq('date', todayDateStr),
+                supabase.from('employee_schedules').select('employee_id, day_of_week, shift_id, is_off').eq('day_of_week', templateDow(todayDateStr)),
+                supabase.from('shifts').select('*')
+              ]);
 
+              // Start of the earliest working slot today (lateness reference), or null
               const getScheduledStart = (empId) => {
-                // 1. Check roster transaction first
-                const tx = rosterTxs?.find(t => t.employee_id === empId && !t.is_off);
-                if (tx) {
-                  return tx.custom_start_time?.slice(0,5) || tx.shifts?.start_time?.slice(0,5) || null;
-                }
-                // 2. Fallback to weekly schedule
-                const sch = weeklyScheds?.find(s => s.employee_id === empId && !s.is_off);
-                if (sch) return sch.shifts?.start_time?.slice(0,5) || null;
-                return null;
+                const slots = effectiveDaySlots({
+                  txs: (rosterTxs || []).filter(t => String(t.employee_id) === String(empId)),
+                  template: templateRowFor(weeklyScheds || [], empId, todayDateStr),
+                  shifts: catalog || []
+                });
+                const primary = primarySlot(slots);
+                return primary && !primary.isOff && primary.hasTime ? primary.start : null;
               };
 
               const summary = {};
@@ -184,13 +180,14 @@ export async function POST(request) {
                 const empId = log.employees?.id || log.employee_id;
                 const position = log.employees?.position || '-';
                 if (!summary[name]) summary[name] = { name, empId, position, in: null, out: null };
-                if (log.action_type === 'check_in') summary[name].in = new Date(log.timestamp);
+                // keep the FIRST check-in of the day (logs are ascending) and the last check-out
+                if (log.action_type === 'check_in' && !summary[name].in) summary[name].in = new Date(log.timestamp);
                 if (log.action_type === 'check_out') summary[name].out = new Date(log.timestamp);
               });
 
               const summaryList = Object.values(summary).sort((a, b) => (a.in?.getTime() || 0) - (b.in?.getTime() || 0));
-              const safeThaiTime = (date) => format(addHours(date, 7), 'HH:mm');
-              const todayStr = format(addHours(new Date(), 7), 'dd/MM/yyyy');
+              const safeThaiTime = (date) => bkkHHMM(date);
+              const todayStr = `${todayDateStr.slice(8, 10)}/${todayDateStr.slice(5, 7)}/${todayDateStr.slice(0, 4)}`;
               
               const contents = [];
 

@@ -1,9 +1,9 @@
-/* Hallmark · route: custom (bespoke) · structure: live roster console
- * paper: oklch(96% 0.006 80) · accent: oklch(62% 0.16 45) · display: Geist Mono · body: Geist Sans
- * axes: light / geometric-sans / warm · gates: all-pass
+/* Hallmark · route: staff shifts · structure: plum header, tab row, bordered sections
+ * Brand v2 (Thai Twist Modern): plum / charcoal / cream, zero icons
  */
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { format, startOfWeek, startOfMonth, endOfMonth, addDays, min as minDate, max as maxDate } from "date-fns";
 import liff from "@line/liff";
 import { supabase } from "../../lib/supabaseClient";
 import { useRealtimeSync } from "../../lib/useRealtimeSync";
@@ -11,7 +11,6 @@ import MyShifts from "./MyShifts";
 import Marketplace from "./Marketplace";
 import TeamSchedule from "./TeamSchedule";
 import NavigationDock from "../_components/NavigationDock";
-import { Calendar, ArrowRightLeft, Users, RefreshCw } from "lucide-react";
 
 export default function ShiftsPage() {
   const [currentUser, setCurrentUser] = useState(null);
@@ -29,7 +28,23 @@ export default function ShiftsPage() {
 
   const [activeTab, setActiveTab] = useState("my-shifts");
 
+  const [allRequests, setAllRequests] = useState([]);
+  const refreshTimerRef = useRef(null);
+
   const LIFF_ID = process.env.NEXT_PUBLIC_LIFF_ID;
+
+  // Roster window the tabs can show (none of them navigates): MyShifts + the swap modal =
+  // this month, TeamSchedule = this week (Mon–Sun), Marketplace = pool requests (dated in
+  // this month, a little beyond at most). Window: from the start of the previous week (or
+  // the 1st, if earlier) to 14 days past the later of month end / week end. Kept tight on
+  // purpose: PostgREST returns at most 1000 rows per request.
+  const rosterRange = () => {
+    const today = new Date();
+    const weekStart = startOfWeek(today, { weekStartsOn: 1 });
+    const from = minDate([startOfMonth(today), addDays(weekStart, -7)]);
+    const to = addDays(maxDate([endOfMonth(today), addDays(weekStart, 6)]), 14);
+    return { from: format(from, "yyyy-MM-dd"), to: format(to, "yyyy-MM-dd") };
+  };
 
   const fetchData = async (isInitial = false) => {
     if (isInitial) setLoading(true);
@@ -42,7 +57,12 @@ export default function ShiftsPage() {
       const { data: schedData } = await supabase.from("employee_schedules").select("*");
 
       // 2. Fetch Transactional Data
-      const { data: ovData } = await supabase.from("roster_transactions").select("*, shifts(*)");
+      const { from, to } = rosterRange();
+      const { data: ovData } = await supabase
+        .from("roster_transactions")
+        .select("id, employee_id, date, slot_type, shift_id, is_off, custom_start_time, custom_end_time, status")
+        .gte("date", from)
+        .lte("date", to);
       const { data: reqData } = await supabase.from("shift_swap_requests").select(
         "*, requester:employees!requester_id(name, nickname, position), peer:employees!target_peer_id(name, nickname), shift:shifts!old_shift_id(name, start_time, end_time)"
       );
@@ -66,6 +86,7 @@ export default function ShiftsPage() {
       setSchedules(schedMap);
       setOverrides(ovData || []);
       setLeaveRequests(leaveData || []);
+      setAllRequests(reqData || []);
       setPoolRequests(reqData?.filter((r) => r.status === "PENDING_PEER" && !r.target_peer_id) || []);
 
       if (empData && empData.length > 0) {
@@ -145,9 +166,18 @@ export default function ShiftsPage() {
     init();
   }, [LIFF_ID]);
 
-  useRealtimeSync(["roster_transactions", "shift_swap_requests", "leave_requests"], (payload) => {
-    fetchData(false);
+  // Debounce realtime bursts (a bulk roster save fires one event per row).
+  useRealtimeSync(["roster_transactions", "shift_swap_requests", "leave_requests"], () => {
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      fetchData(false);
+    }, 500);
   });
+
+  useEffect(() => () => {
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+  }, []);
 
   const handleUserSwitch = (e) => {
     const user = employees.find((emp) => String(emp.id) === String(e.target.value));
@@ -157,130 +187,142 @@ export default function ShiftsPage() {
         localStorage.setItem("demo_user_id", user.id);
       } catch (e) {}
       setMyRequests(
-        overrides?.filter(
+        allRequests.filter(
           (r) => String(r.requester_id) === String(user.id) || String(r.target_peer_id) === String(user.id)
         ) || []
       );
     }
   };
 
+  const handleLogin = () => {
+    if (typeof liff !== "undefined" && liff.login) {
+      liff.login();
+    } else {
+      window.location.href = "https://liff.line.me/2008567449-W868y8RY";
+    }
+  };
+
+  const tabs = [
+    { id: "my-shifts", label: "กะของฉัน" },
+    { id: "marketplace", label: "แลกกะ", count: poolRequests.length },
+    { id: "team", label: "ตารางทีม" }
+  ];
+
+  // Arrow keys move between tabs (WAI-ARIA tabs pattern, automatic activation)
+  const onTabKeyDown = (e) => {
+    const idx = tabs.findIndex((t) => t.id === activeTab);
+    let next = -1;
+    if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = tabs.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    setActiveTab(tabs[next].id);
+    document.getElementById(`shifts-tab-${tabs[next].id}`)?.focus();
+  };
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-rams-bg text-rams-ink flex flex-col items-center justify-center font-mono">
-        <RefreshCw className="w-8 h-8 animate-spin text-rams-orange mb-3" />
-        <div className="text-xs font-bold uppercase tracking-wider text-rams-ink-muted">
-          LOADING LIVE ROSTER...
-        </div>
+      <div className="brand-v2 min-h-screen flex items-center justify-center px-4">
+        <p role="status" className="text-base text-neutral">กำลังโหลดตารางงาน…</p>
       </div>
     );
   }
 
+  const userLabel = currentUser
+    ? currentUser.nickname
+      ? `${currentUser.nickname} (${currentUser.name})`
+      : currentUser.name
+    : null;
+
   return (
-    <div className="min-h-screen bg-rams-bg text-rams-ink safe-bottom-dock">
-      {/* Header */}
-      <header className="border-b border-rams-rule-light bg-rams-panel px-5 py-5">
-        <div className="max-w-3xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-rams-orange"></span>
-              <span className="text-[10px] font-mono font-bold tracking-widest uppercase text-rams-ink-muted">
-                IN THE HAUS · LIVE ROSTER
-              </span>
-            </div>
-            <h1 className="text-xl font-mono font-bold tracking-tight text-rams-ink mt-1">
-              ตารางงาน & ตลาดแลกกะ (SHIFTS)
-            </h1>
-            <p className="text-[11px] font-mono text-rams-ink-muted mt-0.5">
-              ระบบจัดการและสลับกะงานแบบเรียลไทม์
+    <div className="brand-v2 min-h-screen safe-bottom-dock">
+      {/* Header: plum bar */}
+      <header className="bg-plum text-cream border-b border-plum-3">
+        <div className="max-w-3xl mx-auto px-4 flex items-stretch">
+          <div className="flex-1 min-w-0 py-3 pr-4">
+            <h1 className="font-head text-2xl">ตารางงาน</h1>
+            <p className="text-sm text-on-plum-2 break-words" aria-live="polite">
+              {isSyncing
+                ? "กำลังอัปเดต…"
+                : userLabel
+                  ? userLabel
+                  : "ยังไม่ได้เข้าสู่ระบบ"}
             </p>
           </div>
-
-          <div className="flex items-center gap-2">
-            {isSyncing && <RefreshCw className="w-3.5 h-3.5 text-rams-orange animate-spin" />}
-            {isAdminSession ? (
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-mono font-bold uppercase px-2 py-1 bg-rams-amber/20 text-rams-ink border border-rams-rule rounded-sm">
-                  ADMIN VIEW
-                </span>
-                <select
-                  className="text-xs font-mono font-bold border border-rams-rule rounded-sm bg-rams-bg text-rams-ink p-2 outline-none focus:border-rams-orange cursor-pointer"
-                  value={currentUser?.id || ""}
-                  onChange={handleUserSwitch}
-                >
-                  {employees.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.nickname ? `${e.nickname} (${e.name})` : e.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : currentUser ? (
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-rams-bg border border-rams-rule-light rounded-sm">
-                <span className="w-2 h-2 rounded-full bg-rams-green"></span>
-                <span className="text-xs font-mono font-bold text-rams-ink">
-                  {currentUser.nickname ? `${currentUser.nickname} (${currentUser.name})` : currentUser.name}
-                </span>
-              </div>
-            ) : (
+          {!currentUser && !isAdminSession && (
+            <div className="border-l border-plum-3 pl-4 py-3 flex items-center">
               <button
-                onClick={() => {
-                  if (typeof liff !== "undefined" && liff.login) {
-                    liff.login();
-                  } else {
-                    window.location.href = "https://liff.line.me/2008567449-W868y8RY";
-                  }
-                }}
-                className="px-3.5 py-2 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-sm text-xs font-mono font-bold border border-rams-rule tactile-btn-sm cursor-pointer"
+                type="button"
+                onClick={handleLogin}
+                className="min-h-12 px-4 bg-plum-2 hover:bg-plum-3 text-cream border border-plum-3 text-base font-semibold transition-colors duration-150"
               >
-                LINE Login เพื่อจัดการกะ
+                เข้าสู่ระบบด้วย LINE
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
-        {/* Tab Switcher */}
-        <div className="max-w-3xl mx-auto mt-4 pt-3 border-t border-rams-rule-light flex gap-2">
-          <button
-            onClick={() => setActiveTab("my-shifts")}
-            className={`flex-1 py-2 px-3 rounded-sm font-mono font-bold text-xs flex items-center justify-center gap-1.5 transition-all tactile-btn-sm ${
-              activeTab === "my-shifts"
-                ? "bg-rams-ink text-rams-panel border border-rams-ink"
-                : "bg-rams-bg text-rams-ink-muted border border-rams-rule-light hover:text-rams-ink"
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5" />
-            <span>กะของฉัน (MY SHIFTS)</span>
-          </button>
-          <button
-            onClick={() => setActiveTab("marketplace")}
-            className={`flex-1 py-2 px-3 rounded-sm font-mono font-bold text-xs flex items-center justify-center gap-1.5 transition-all tactile-btn-sm relative ${
-              activeTab === "marketplace"
-                ? "bg-rams-ink text-rams-panel border border-rams-ink"
-                : "bg-rams-bg text-rams-ink-muted border border-rams-rule-light hover:text-rams-ink"
-            }`}
-          >
-            <ArrowRightLeft className="w-3.5 h-3.5" />
-            <span>ตลาดแลกกะ (MARKET)</span>
-            {poolRequests.length > 0 && (
-              <span className="w-2 h-2 rounded-full bg-rams-orange animate-pulse" />
-            )}
-          </button>
-          <button
-            onClick={() => setActiveTab("team")}
-            className={`flex-1 py-2 px-3 rounded-sm font-mono font-bold text-xs flex items-center justify-center gap-1.5 transition-all tactile-btn-sm ${
-              activeTab === "team"
-                ? "bg-rams-ink text-rams-panel border border-rams-ink"
-                : "bg-rams-bg text-rams-ink-muted border border-rams-rule-light hover:text-rams-ink"
-            }`}
-          >
-            <Users className="w-3.5 h-3.5" />
-            <span>ตารางทีม (TEAM)</span>
-          </button>
-        </div>
+        {isAdminSession && (
+          <div className="border-t border-plum-3">
+            <label className="max-w-3xl mx-auto px-4 py-2 flex items-center gap-3">
+              <span className="shrink-0 text-sm text-on-plum-2">มุมมองแอดมิน</span>
+              <select
+                className="flex-1 min-w-0 min-h-12 px-3 bg-plum-2 text-cream border border-plum-3 text-base cursor-pointer"
+                value={currentUser?.id || ""}
+                onChange={handleUserSwitch}
+              >
+                {employees.map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.nickname ? `${e.nickname} (${e.name})` : e.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
       </header>
 
+      <div className="max-w-3xl mx-auto px-4 pt-4">
+        {/* Tabs: one bordered row of three cells */}
+        <div
+          role="tablist"
+          aria-label="ตารางงาน"
+          onKeyDown={onTabKeyDown}
+          className="grid grid-cols-3 gap-px bg-rule border border-rule"
+        >
+          {tabs.map((t) => {
+            const selected = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`shifts-tab-${t.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls="shifts-tabpanel"
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setActiveTab(t.id)}
+                className={`min-h-12 px-2 text-base transition-colors duration-150 ${
+                  selected ? "bg-charcoal text-cream font-semibold" : "bg-cream text-charcoal hover:bg-paper-2"
+                }`}
+              >
+                {t.label}
+                {t.count > 0 && <span className="font-num text-sm"> ({t.count})</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Content Area */}
-      <main className="max-w-3xl mx-auto p-4 sm:p-6 space-y-6">
+      <main
+        id="shifts-tabpanel"
+        role="tabpanel"
+        aria-labelledby={`shifts-tab-${activeTab}`}
+        className="max-w-3xl mx-auto px-4 py-4 flex flex-col gap-4"
+      >
         {activeTab === "my-shifts" && (
           <MyShifts
             currentUser={currentUser}
@@ -297,6 +339,8 @@ export default function ShiftsPage() {
           <Marketplace
             currentUser={currentUser}
             shifts={shifts}
+            schedules={schedules}
+            overrides={overrides}
             poolRequests={poolRequests}
             myRequests={myRequests}
             onRefresh={() => fetchData(false)}

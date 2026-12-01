@@ -23,6 +23,16 @@ import WeatherCard from "./components/WeatherCard";
 import QRScannerModal from "./components/QRScannerModal";
 import KpiGate, { deadlineText } from "./components/KpiGate";
 import { sfx } from "../../utils/soundEffects";
+import {
+  effectiveDaySlots,
+  primarySlot,
+  isDayOff,
+  templateDow,
+  templateRowFor,
+  bkkDateStr,
+  bkkHHMM
+} from "../../utils/shiftCatalog";
+import { lateMinutesFor, isLateBy, slotForCheckIn } from "../../utils/shiftStatus";
 
 export default function CheckIn() {
   // --- State ---
@@ -111,6 +121,7 @@ export default function CheckIn() {
   const [devMode, setDevMode] = useState(false);
   const fileInputRef = useRef(null);
   const watchIdRef = useRef(null);
+  const shiftCatalogRef = useRef(null); // Promise<shift[]>, see loadShiftCatalog
 
   // --- Constants ---
   const OFFICIAL_LIFF_URL = "https://liff.line.me/2008567449-W868y8RY";
@@ -382,42 +393,27 @@ export default function CheckIn() {
       const monStr = format(mon, 'yyyy-MM-dd');
       const sunStr = format(sun, 'yyyy-MM-dd');
 
-      // Fetch transactions (both draft and published)
-      const { data: txs } = await supabase
-        .from('roster_transactions')
-        .select('date, shift_id, is_off, custom_start_time, custom_end_time, shifts(*)')
-        .eq('employee_id', empId)
-        .gte('date', monStr)
-        .lte('date', sunStr);
-
-      // Fetch overrides
-      const { data: overrides } = await supabase
-        .from('roster_overrides')
-        .select('date, shift_id, is_off, custom_start_time, custom_end_time')
-        .eq('employee_id', empId)
-        .gte('date', monStr)
-        .lte('date', sunStr);
-
-      // Fetch templates
-      const { data: templates } = await supabase
-        .from('employee_schedules')
-        .select('day_of_week, is_off, shift_id, shifts(*)')
-        .eq('employee_id', empId);
-
-      // Fetch leaves for this week to show in weekly schedule
-      const { data: weekLeaves } = await supabase
-        .from('leave_requests')
-        .select('leave_date, leave_type, status')
-        .eq('employee_id', empId)
-        .eq('status', 'approved')
-        .gte('leave_date', monStr)
-        .lte('leave_date', sunStr);
-
-      // Map template schedules
-      const templateMap = {};
-      templates?.forEach(t => {
-        templateMap[t.day_of_week] = t;
-      });
+      // Roster rows (any status, every slot) + weekly template + leaves + shift catalog (cached)
+      const [{ data: txs }, { data: templates }, { data: weekLeaves }, allShifts] = await Promise.all([
+        supabase
+          .from('roster_transactions')
+          .select('employee_id, date, slot_type, shift_id, is_off, custom_start_time, custom_end_time')
+          .eq('employee_id', empId)
+          .gte('date', monStr)
+          .lte('date', sunStr),
+        supabase
+          .from('employee_schedules')
+          .select('employee_id, day_of_week, is_off, shift_id')
+          .eq('employee_id', empId),
+        supabase
+          .from('leave_requests')
+          .select('leave_date, leave_type, status')
+          .eq('employee_id', empId)
+          .eq('status', 'approved')
+          .gte('leave_date', monStr)
+          .lte('leave_date', sunStr),
+        loadShiftCatalog()
+      ]);
 
       // Map week leaves
       const leaveMap = new Map();
@@ -425,53 +421,21 @@ export default function CheckIn() {
         leaveMap.set(l.leave_date, l);
       });
 
-      // Fetch all shifts
-      const { data: allShifts } = await supabase.from('shifts').select('*');
-
-      // Compute weekly roster
+      // Compute weekly roster: roster rows → weekly template (Sunday = 0) → no schedule
       const calculatedWeekly = [];
       for (let i = 0; i < 7; i++) {
         const day = addDays(mon, i);
         const dateStr = format(day, 'yyyy-MM-dd');
-        const dayOfWeekIndex = (day.getDay() + 6) % 7; // 0 = Mon, 6 = Sun
+        const isLeave = leaveMap.has(dateStr);
+        const leaveType = leaveMap.get(dateStr)?.leave_type || '';
 
-        let shiftName = '';
-        let shiftTime = '';
-        let isOff = false;
-        let isLeave = leaveMap.has(dateStr);
-        let leaveType = leaveMap.get(dateStr)?.leave_type || '';
-
-        const tx = txs?.find(t => t.date === dateStr);
-        const ov = overrides?.find(o => o.date === dateStr);
-        const tmpl = templateMap[dayOfWeekIndex];
-
-        if (tx) {
-          if (tx.is_off) {
-            isOff = true;
-          } else {
-            const sDef = tx.shifts || allShifts?.find(s => s.id === tx.shift_id);
-            shiftName = sDef ? sDef.name : 'กะงาน';
-            shiftTime = `${(tx.custom_start_time || sDef?.start_time || '').slice(0, 5)}-${(tx.custom_end_time || sDef?.end_time || '').slice(0, 5)}`;
-          }
-        } else if (ov) {
-          if (ov.is_off) {
-            isOff = true;
-          } else {
-            const sDef = allShifts?.find(s => s.id === ov.shift_id);
-            shiftName = sDef ? sDef.name + ' (Sub)' : 'กะพิเศษ';
-            shiftTime = `${(ov.custom_start_time || sDef?.start_time || '').slice(0, 5)}-${(ov.custom_end_time || sDef?.end_time || '').slice(0, 5)}`;
-          }
-        } else if (tmpl) {
-          if (tmpl.is_off || !tmpl.shift_id) {
-            isOff = true;
-          } else {
-            const sDef = tmpl.shifts || allShifts?.find(s => s.id === tmpl.shift_id);
-            shiftName = sDef ? sDef.name : 'กะงาน';
-            shiftTime = `${(sDef?.start_time || '').slice(0, 5)}-${(sDef?.end_time || '').slice(0, 5)}`;
-          }
-        } else {
-          isOff = true;
-        }
+        const slots = effectiveDaySlots({
+          txs: (txs || []).filter(t => t.date === dateStr),
+          template: templateRowFor(templates || [], empId, dateStr),
+          shifts: allShifts
+        });
+        const workSlots = slots.filter(s => !s.isOff);
+        const first = primarySlot(workSlots);
 
         calculatedWeekly.push({
           date: day,
@@ -479,11 +443,13 @@ export default function CheckIn() {
           dayName: format(day, 'EEE'),
           dateNum: format(day, 'd'),
           isToday: isSameDay(day, new Date()),
-          isOff: isOff && !isLeave,
+          isOff: isDayOff(slots) && !isLeave,
+          noSchedule: slots.length === 0 && !isLeave,
           isLeave,
           leaveType,
-          shiftName,
-          shiftTime
+          shiftName: workSlots.map(s => s.label).join(' + '),
+          shiftStart: first?.start || '',
+          shiftTime: workSlots.map(s => s.timeLabel).filter(Boolean).join(', ')
         });
       }
       setWeeklySchedule(calculatedWeekly);
@@ -603,116 +569,59 @@ export default function CheckIn() {
         return;
       }
 
-      const today = new Date();
-      const dateStr = format(today, 'yyyy-MM-dd');
-      const dayOfWeek = today.getDay();
-      // Let's assume 0=Sunday, 1=Monday. roster_weekly_schedules usually uses 0-6.
+      // Today's slots: all roster rows (any status) → weekly template (Sunday = 0)
+      const dateStr = bkkDateStr(new Date());
+      const [{ data: txs }, { data: templates }, allShifts] = await Promise.all([
+        supabase.from('roster_transactions')
+          .select('employee_id, date, slot_type, shift_id, is_off, custom_start_time, custom_end_time')
+          .eq('employee_id', emp.id)
+          .eq('date', dateStr),
+        supabase.from('employee_schedules')
+          .select('employee_id, day_of_week, shift_id, is_off')
+          .eq('employee_id', emp.id)
+          .eq('day_of_week', templateDow(dateStr)),
+        loadShiftCatalog()
+      ]);
 
-      // 1. Check Roster Transactions (highest priority, including DRAFT/PUBLISHED)
-      const { data: tx } = await supabase.from('roster_transactions')
-        .select('*, shifts(*)')
-        .eq('employee_id', emp.id)
-        .eq('date', dateStr)
-        .maybeSingle();
-
-      if (tx) {
-        if (tx.is_off) {
-          setShiftContext(null);
-          return;
-        }
-
-        const sDef = tx.shifts;
-        const startVal = tx.custom_start_time || sDef?.start_time;
-        const endVal = tx.custom_end_time || sDef?.end_time;
-
-        if (startVal && endVal) {
-          setShiftContext({
-            start: startVal,
-            end: endVal,
-            getType: 'Roster',
-            isLate: checkIsLate(startVal)
-          });
-          return;
-        }
-      }
-
-      // 2. Check Overrides
-      const { data: override } = await supabase.from('roster_overrides')
-        .select('*')
-        .eq('employee_id', emp.id)
-        .eq('date', dateStr)
-        .maybeSingle();
-
-      if (override) {
-        if (override.is_off) {
-          setShiftContext(null);
-          return;
-        }
-
-        // Fetch shift name just in case
-        // const { data: shift } = await supabase.from('shifts').select('name').eq('id', override.shift_id).single();
-
-        setShiftContext({
-          start: override.custom_start_time,
-          end: override.custom_end_time,
-          getType: 'Override',
-          isLate: checkIsLate(override.custom_start_time)
-        });
+      const slots = effectiveDaySlots({
+        txs: txs || [],
+        template: templateRowFor(templates || [], emp.id, dateStr),
+        shifts: allShifts
+      });
+      // Same slot rule as the punch API: the slot this check-in belongs to (split days pick the next slot)
+      const slot = slotForCheckIn(slots, bkkHHMM(new Date()));
+      if (!slot || slot.isOff || !slot.hasTime) {
+        setShiftContext(null);
         return;
       }
 
-      // 3. Check Weekly Schedule
-      const { data: weekly } = await supabase.from('employee_schedules')
-        .select('shift_id, is_off')
-        .eq('employee_id', emp.id)
-        .eq('day_of_week', dayOfWeek === 0 ? 6 : dayOfWeek - 1) // Adjust if DB uses 0=Mon. Standard JS 0=Sun. 
-        // NOTE: Usually projects stick to JS or SQL. Postgres ISODOW 1-7 (1=Mon). 
-        // Let's assume 0=Monday for now based on TeamSchedule `startOfWeek(today, { weekStartsOn: 1 })`.
-        // `weekDays` in TeamSchedule are 0..6 indices from Monday.
-        // So JS Day 1 (Mon) -> DB 0. JS Day 0 (Sun) -> DB 6.
-        .maybeSingle();
-
-      // Correction: TeamSchedule:
-      // const weekDays = Array.from({ length: 7 }).map((_, i) => addDays(startOfCurrentWeek, i));
-      // keys off map index.
-      // let's try direct map:
-      // If DB `day_of_week` is 0=Mon, 1=Tue...
-      // JS `getDay()`: 0=Sun, 1=Mon...
-      // MAPPING: (dayOfWeek + 6) % 7 
-      // Mon(1) -> 0. Sun(0) -> 6.
-
-      const dayIndex = (dayOfWeek + 6) % 7;
-
-      const { data: weeklySchedule } = await supabase.from('employee_schedules')
-        .select('shift_id, is_off')
-        .eq('employee_id', emp.id)
-        .eq('day_of_week', dayIndex)
-        .maybeSingle();
-
-      if (weeklySchedule && !weeklySchedule.is_off && weeklySchedule.shift_id) {
-        const { data: shift } = await supabase.from('shifts').select('*').eq('id', weeklySchedule.shift_id).maybeSingle();
-        if (shift) {
-          setShiftContext({
-            start: shift.start_time,
-            end: shift.end_time,
-            getType: 'Template',
-            isLate: checkIsLate(shift.start_time)
-          });
-        }
-      } else {
-        setShiftContext(null);
-      }
+      setShiftContext({
+        start: slot.start,
+        end: slot.end,
+        label: slots.filter(s => !s.isOff).map(s => s.timeLabel).filter(Boolean).join(', '),
+        getType: slot.source === 'TEMPLATE' ? 'Template' : 'Roster',
+        isLate: isLateBy(lateMinutesFor(bkkHHMM(new Date()), slot))
+      });
     } catch (e) {
       console.error("Shift Fetch Error:", e);
     }
   };
 
-  const checkIsLate = (startTime) => {
-    const now = new Date();
-    const [h, m] = startTime.split(':').map(Number);
-    const shiftStart = new Date();
-    shiftStart.setHours(h, m, 0, 0);
-    return now > shiftStart;
+  // Shift catalog: fetched once per page load and kept (realtime events don't refetch it)
+  const loadShiftCatalog = () => {
+    if (!shiftCatalogRef.current) {
+      shiftCatalogRef.current = supabase
+        .from('shifts')
+        .select('id, name, start_time, end_time, color, is_active')
+        .then(({ data, error }) => {
+          if (error || !data) {
+            shiftCatalogRef.current = null; // retry on the next call
+            return [];
+          }
+          return data;
+        });
+    }
+    return shiftCatalogRef.current;
   };
 
   const handleStartCheckIn = () => {
@@ -1183,7 +1092,7 @@ export default function CheckIn() {
               <div className="flex-1 px-4 py-3">
                 <p className={sectionLabel}>กะวันนี้</p>
                 <p className="font-num text-xl text-charcoal">
-                  {shiftContext.start.slice(0, 5)}–{shiftContext.end.slice(0, 5)}
+                  {shiftContext.label || `${shiftContext.start.slice(0, 5)}–${shiftContext.end.slice(0, 5)}`}
                 </p>
               </div>
               {isLate && (
@@ -1509,7 +1418,7 @@ export default function CheckIn() {
                     {weeklySchedule.map((day, idx) => {
                       const dayInitialsMap = { Mon: 'จ', Tue: 'อ', Wed: 'พ', Thu: 'พฤ', Fri: 'ศ', Sat: 'ส', Sun: 'อา' };
                       const thaiInitial = dayInitialsMap[day.dayName] || day.dayName;
-                      const timeDisplay = day.isLeave ? 'ลา' : day.isOff ? 'หยุด' : (day.shiftTime ? day.shiftTime.split('-')[0] : 'งาน');
+                      const timeDisplay = day.isLeave ? 'ลา' : day.isOff ? 'หยุด' : day.noSchedule ? '–' : (day.shiftStart || 'งาน');
                       const isSelected = selectedDaySchedule?.dateStr === day.dateStr;
 
                       return (
@@ -1528,8 +1437,8 @@ export default function CheckIn() {
                           <span className="font-num text-base">{day.dateNum}</span>
                           <span className={cn(
                             "text-[13px] !leading-5 whitespace-nowrap",
-                            !day.isLeave && !day.isOff && day.shiftTime && "font-num text-xs",
-                            day.isToday ? "text-cream" : day.isLeave ? "text-plum font-semibold" : day.isOff ? "text-neutral" : "text-charcoal"
+                            !day.isLeave && !day.isOff && day.shiftStart && "font-num text-xs",
+                            day.isToday ? "text-cream" : day.isLeave ? "text-plum font-semibold" : (day.isOff || day.noSchedule) ? "text-neutral" : "text-charcoal"
                           )}>
                             {timeDisplay}
                           </span>
@@ -1553,10 +1462,12 @@ export default function CheckIn() {
                             ? leaveLabel(selectedDaySchedule.leaveType)
                             : selectedDaySchedule.isOff
                               ? 'วันหยุด'
-                              : selectedDaySchedule.shiftName || 'กะงาน'}
+                              : selectedDaySchedule.noSchedule
+                                ? 'ยังไม่มีตาราง'
+                                : selectedDaySchedule.shiftName || 'กะงาน'}
                         </p>
                       </div>
-                      {!selectedDaySchedule.isOff && !selectedDaySchedule.isLeave && selectedDaySchedule.shiftTime && (
+                      {!selectedDaySchedule.isOff && !selectedDaySchedule.isLeave && !selectedDaySchedule.noSchedule && selectedDaySchedule.shiftTime && (
                         <span className="font-num text-base text-charcoal shrink-0">{selectedDaySchedule.shiftTime}</span>
                       )}
                     </motion.div>

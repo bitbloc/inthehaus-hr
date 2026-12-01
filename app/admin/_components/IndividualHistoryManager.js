@@ -11,6 +11,8 @@ import * as XLSX from "xlsx";
 import { Badge } from "./ui/Badge";
 import { Card } from "./ui/Card";
 import { formatDate, formatTime } from "../../../utils/format";
+import { isDayOff } from "../../../utils/shiftCatalog";
+import { createShiftLookup, evaluateCheckIn } from "../../../utils/shiftStatus";
 
 // Staff Avatar with image fallback & Dieter Rams aesthetic
 function StaffAvatar({ employee, className = "w-11 h-11", textClassName = "text-base" }) {
@@ -104,6 +106,9 @@ export default function IndividualHistoryManager({
     const pairedDailyShifts = useMemo(() => {
         if (!currentEmployee || !individualLogs.length) return [];
 
+        // Shared resolver: roster rows (custom times first) → weekly template (Sunday = 0)
+        const lookup = createShiftLookup({ txs: transactions, templates: schedules, shifts });
+
         // Sort logs ascending by timestamp
         const sortedLogs = [...individualLogs].sort(
             (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
@@ -143,27 +148,10 @@ export default function IndividualHistoryManager({
             const firstCheckIn = checkIns[0] || null;
             const lastCheckOut = checkOuts[checkOuts.length - 1] || null;
 
-            // Scheduled Shift for this date (from roster_transactions or weekly template)
-            const tx = transactions.find(t => 
-                String(t.employee_id) === String(selectedEmpId) && t.date === dateStr
-            );
-
-            let scheduledShift = null;
-            let isOffDay = false;
-
-            if (tx) {
-                isOffDay = tx.is_off;
-                if (tx.shift_id) {
-                    scheduledShift = shifts.find(s => s.id === tx.shift_id) || tx.shifts;
-                }
-            } else {
-                const dayOfWeek = dateObj.getDay();
-                const sched = schedules[selectedEmpId]?.[dayOfWeek];
-                if (sched) {
-                    isOffDay = sched.is_off;
-                    scheduledShift = sched.shifts;
-                }
-            }
+            // Scheduled slots for this date (all of them; a split day has several)
+            const daySlots = lookup.slotsFor(selectedEmpId, dateStr);
+            const scheduledSlots = daySlots.filter(sl => !sl.isOff);
+            const isOffDay = isDayOff(daySlots);
 
             // Calculate duration in minutes and hours
             let workMinutes = 0;
@@ -186,22 +174,18 @@ export default function IndividualHistoryManager({
             let lateMinutes = 0;
 
             if (firstCheckIn) {
-                const checkInDate = new Date(firstCheckIn.timestamp);
-                if (isOffDay) {
+                // Same rule as every other screen: earliest slot's resolved start + grace
+                const r = evaluateCheckIn(lookup, selectedEmpId, firstCheckIn.timestamp);
+                if (r.kind === "OFF_DAY") {
                     statusBadge = { label: "ทำงานวันหยุด", color: "purple" };
-                } else if (scheduledShift?.start_time) {
-                    const [sh, sm] = scheduledShift.start_time.split(":");
-                    const shiftStart = new Date(checkInDate);
-                    shiftStart.setHours(parseInt(sh, 10), parseInt(sm, 10), 0, 0);
-
-                    const diff = differenceInMinutes(checkInDate, shiftStart);
-                    if (diff > 15) {
-                        isLate = true;
-                        lateMinutes = diff;
-                        statusBadge = { label: `สาย +${diff} นาที`, color: "amber" };
-                    } else {
-                        statusBadge = { label: "ตรงเวลา", color: "emerald" };
-                    }
+                } else if (r.kind === "LATE") {
+                    isLate = true;
+                    lateMinutes = r.lateMinutes;
+                    statusBadge = { label: `สาย +${r.lateMinutes} นาที`, color: "amber" };
+                } else if (r.kind === "ON_TIME") {
+                    statusBadge = { label: "ตรงเวลา", color: "emerald" };
+                } else if (r.kind === "NO_SCHEDULE") {
+                    statusBadge = { label: "ยังไม่มีตาราง", color: "slate" };
                 } else {
                     statusBadge = { label: "เข้างานปกติ", color: "emerald" };
                 }
@@ -222,7 +206,7 @@ export default function IndividualHistoryManager({
                 logs: logsOnDate,
                 firstCheckIn,
                 lastCheckOut,
-                scheduledShift,
+                scheduledSlots,
                 isOffDay,
                 workMinutes,
                 durationText,
@@ -291,7 +275,7 @@ export default function IndividualHistoryManager({
                     (l.mood_status && l.mood_status.toLowerCase().includes(q)) ||
                     (l.mood_note && l.mood_note.toLowerCase().includes(q))
                 );
-                const matchShift = s.scheduledShift?.name?.toLowerCase().includes(q);
+                const matchShift = s.scheduledSlots.some(sl => sl.label.toLowerCase().includes(q));
                 if (!matchDate && !matchNote && !matchShift) return false;
             }
 
@@ -329,7 +313,9 @@ export default function IndividualHistoryManager({
                 "วันในสัปดาห์": format(item.dateObj, "EEEE", { locale: th }),
                 "ชื่อพนักงาน": currentEmployee.name,
                 "ชื่อเล่น": currentEmployee.nickname || "-",
-                "กะงานที่กำหนด": item.scheduledShift ? `${item.scheduledShift.name} (${item.scheduledShift.start_time} - ${item.scheduledShift.end_time})` : (item.isOffDay ? "วันหยุด" : "-"),
+                "กะงานที่กำหนด": item.scheduledSlots.length > 0
+                    ? item.scheduledSlots.map(sl => sl.hasTime ? `${sl.label} (${sl.start} - ${sl.end})` : sl.label).join(", ")
+                    : (item.isOffDay ? "วันหยุด" : "-"),
                 "เวลาเข้างาน": item.firstCheckIn ? formatTime(item.firstCheckIn.timestamp) : "-",
                 "เวลาออกงาน": item.lastCheckOut ? formatTime(item.lastCheckOut.timestamp) : "-",
                 "ชั่วโมงทำงานจริง": item.durationText,
@@ -678,7 +664,7 @@ export default function IndividualHistoryManager({
                                     filteredShifts.map((dayItem) => {
                                         const { 
                                             dateStr, dateObj, firstCheckIn, lastCheckOut, 
-                                            scheduledShift, isOffDay, durationText, 
+                                            scheduledSlots, isOffDay, durationText, 
                                             statusBadge, isLate, isMissingCheckout 
                                         } = dayItem;
 
@@ -694,15 +680,21 @@ export default function IndividualHistoryManager({
 
                                                 {/* Scheduled Shift */}
                                                 <td className="py-3 px-4 whitespace-nowrap">
-                                                    {scheduledShift ? (
-                                                        <div className="flex items-center gap-1.5">
-                                                            <span className="w-2 h-2 bg-plum" />
-                                                            <span className="font-semibold text-charcoal">
-                                                                {scheduledShift.name}
-                                                            </span>
-                                                            <span className="text-xs text-neutral">
-                                                                ({scheduledShift.start_time} - {scheduledShift.end_time})
-                                                            </span>
+                                                    {scheduledSlots.length > 0 ? (
+                                                        <div className="space-y-0.5">
+                                                            {scheduledSlots.map((sl, idx) => (
+                                                                <div key={idx} className="flex items-center gap-1.5">
+                                                                    <span className="w-2 h-2 bg-plum" />
+                                                                    <span className="font-semibold text-charcoal">
+                                                                        {sl.label}
+                                                                    </span>
+                                                                    {sl.hasTime && (
+                                                                        <span className="text-xs text-neutral">
+                                                                            ({sl.start} - {sl.end})
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            ))}
                                                         </div>
                                                     ) : isOffDay ? (
                                                         <Badge color="purple">วันหยุด</Badge>

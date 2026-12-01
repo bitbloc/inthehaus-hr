@@ -1,4 +1,5 @@
 import { differenceInMinutes } from "date-fns";
+import { effectiveDaySlots, templateRowFor } from "./shiftCatalog.js";
 
 /*
  * Payroll engine (rules confirmed by the owner, 2026-11-25):
@@ -234,31 +235,29 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
         };
 
         monthDates.forEach(dateStr => {
-            let dailyTxs = empTxs[dateStr] || [];
+            // Roster rows of the day (any status); none → weekly template (Sunday = 0).
+            const daySlots = effectiveDaySlots({
+                txs: empTxs[dateStr] || [],
+                template: templateRowFor(weeklySchedules, emp.id, dateStr),
+                shifts
+            });
 
-            // Fallback: weekly template (DB day_of_week: Mon = 0 … Sun = 6)
-            if (dailyTxs.length === 0 && weeklySchedules.length > 0) {
-                const dbDow = (at(dateStr, '12:00').getUTCDay() + 6) % 7;
-                const ws = weeklySchedules.find(s => s.employee_id === emp.id && s.day_of_week === dbDow);
-                if (ws?.is_off) dailyTxs = [{ is_off: true, slot_type: 'MAIN' }];
-                else if (ws?.shift_id) dailyTxs = [{ slot_type: 'MAIN', shift_id: ws.shift_id, custom_start_time: ws.custom_start_time || null, custom_end_time: ws.custom_end_time || null, is_off: false }];
-            }
-
-            const workSlots = dailyTxs
-                .filter(t => !t.is_off)
-                .map(t => {
-                    const shift = (shifts || []).find(s => s.id === t.shift_id);
-                    const st = (t.custom_start_time || shift?.start_time || '').slice(0, 5);
-                    const en = (t.custom_end_time || shift?.end_time || '').slice(0, 5);
-                    if (!st || !en) return null;
-                    return { tx: t, shift, st, en, ...slotRange(dateStr, st, en) };
-                })
-                .filter(Boolean)
+            // Working slots with a time, in roster order then by start (as before)
+            const workSlots = daySlots
+                .filter(slot => !slot.isOff && slot.hasTime)
+                .map(slot => ({
+                    slot,
+                    slotType: slot.slotType,
+                    shift: slot.shift || undefined,
+                    st: slot.start,
+                    en: slot.end,
+                    ...slotRange(dateStr, slot.start, slot.end)
+                }))
                 .sort((a, b) => a.start - b.start);
 
             // ── Case A: scheduled work ──────────────────────────────────────
             if (workSlots.length > 0) {
-                const regular = workSlots.filter(s => s.tx.slot_type !== 'OVERTIME');
+                const regular = workSlots.filter(s => s.slotType !== 'OVERTIME');
                 const base = regular.length ? regular : workSlots;
                 const schedStart = base[0].start;
                 const schedEnd = new Date(Math.max(...base.map(s => s.end.getTime())));
@@ -266,7 +265,7 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
                 const winStart = new Date(workSlots[0].start.getTime() - 4 * 3600000);
                 const winEnd = new Date(Math.max(...workSlots.map(s => s.end.getTime())) + 6 * 3600000);
                 const label = workSlots.map(s => `${s.st}-${s.en}${s.shift?.name ? ` (${s.shift.name})` : ''}`).join(' + ');
-                const slotType = workSlots.length > 1 ? workSlots.map(s => s.tx.slot_type || 'MAIN').join('+') : (workSlots[0].tx.slot_type || 'MAIN');
+                const slotType = workSlots.length > 1 ? workSlots.map(s => s.slotType).join('+') : workSlots[0].slotType;
                 const dayBase = { date: dateStr, slot_type: slotType, shift: label, scheduled_in: fmtTime(schedStart), scheduled_out: fmtTime(schedEnd) };
 
                 const p = takeDayPunches(punches, used, winStart, winEnd);
@@ -275,7 +274,7 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
                 const slotWage = (s) => {
                     const hrs = minsBetween(s.start, s.end) / 60;
                     if (s.shift?.rate && Number(s.shift.rate) > 0) return { pay: Number(s.shift.rate), fixed: true };
-                    if (hrs >= 11 || s.tx.slot_type === 'DOUBLE') return { pay: doubleRate, fixed: true };
+                    if (hrs >= 11) return { pay: doubleRate, fixed: true };
                     if (hrs <= 5.5) return rates.rush_4h ? { pay: Number(rates.rush_4h), fixed: true } : { pay: hrs * hourlyRate, fixed: false };
                     return { pay: Number(rates.daily_rate || rates.morning || rates.evening || 350), fixed: true };
                 };
@@ -363,7 +362,7 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
             }
 
             // ── Case B: scheduled OFF ────────────────────────────────────────
-            if (dailyTxs.some(t => t.is_off)) {
+            if (daySlots.some(slot => slot.isOff)) {
                 payFreeDay(dateStr, 'OFF', 'OFF-DAY WORK', 'MISSED CHECK-OUT (OFF-DAY)', 'MISSED CHECK-IN (OFF-DAY)');
                 return;
             }
@@ -479,7 +478,7 @@ export const resolveShiftWage = (shift, empRates, slotType, regularHours = 8, ho
     if ((normName.includes('ดึก') || normName.includes('ข้ามคืน') || normName.includes('night') || normName.includes('late')) && rates.night > 0) {
         return Number(rates.night);
     }
-    if ((slotType === 'SPLIT' || slotType === 'DOUBLE' || normName.includes('ควบ') || normName.includes('double')) && rates.double > 0) {
+    if ((slotType === 'SPLIT' || normName.includes('ควบ') || normName.includes('double')) && rates.double > 0) {
         return Number(rates.double);
     }
     if ((normName.includes('4h') || normName.includes('4 ชม') || normName.includes('rush')) && rates.rush_4h > 0) {

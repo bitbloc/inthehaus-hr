@@ -1,26 +1,130 @@
-import { format, addHours, startOfTomorrow, parseISO, startOfWeek, addDays } from 'date-fns';
+import { format, parseISO } from 'date-fns';
 import { getEffectiveRoster } from '../../../../utils/roster';
 import { LATE_GRACE_MINUTES, minutesAfter } from '../../../../utils/attendance';
 import { getEmployeeByLineId, checkIsBoss } from '../../../../utils/memory';
 import { getServiceClient } from '../../../../lib/supabaseServer';
 import { buildPayloadPostbackData, readPostbackPayload, PAYLOAD_TOO_LONG_TEXT } from '../../../../utils/postbackPayload';
 import { BRAND } from '@/utils/brand';
+import {
+  bkkDateStr,
+  bkkHHMM,
+  effectiveDaySlots,
+  normalizeRosterRow,
+  primarySlot,
+  RosterValidationError,
+  shiftColorClasses,
+  templateDow,
+  templateRowFor
+} from '../../../../utils/shiftCatalog';
+import { buildLeaveCells } from '../../../../utils/leaveRoster';
 
 // LINE webhook has no user session: use the service-role client (falls back to anon until
 // SUPABASE_SERVICE_ROLE_KEY is set) so roster writes keep working once anon writes are revoked.
 const supabase = getServiceClient();
 
+/** 'YYYY-MM-DD' + n days, timezone-independent */
+function addDaysStr(dateStr, n) {
+  const d = new Date(`${String(dateStr).slice(0, 10)}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Monday of the (display) week that contains dateStr — a week boundary, not a template lookup */
+function mondayOfWeek(dateStr) {
+  return addDaysStr(dateStr, -((templateDow(dateStr) + 6) % 7));
+}
+
+/** The shift catalog, fetched once per handler call */
+async function loadShiftCatalog() {
+  const { data, error } = await supabase.from('shifts').select('*');
+  if (error) console.error('Shift catalog fetch error:', error);
+  return data || [];
+}
+
+/** a shift_id only when it exists in the catalog, else null (unknown ids count as missing) */
+function knownShiftId(shiftId, catalog) {
+  if (shiftId === null || shiftId === undefined || shiftId === '') return null;
+  return (catalog || []).some(sh => String(sh.id) === String(shiftId)) ? shiftId : null;
+}
+
+/** Upsert normalized roster rows; returns the Supabase error (or null) */
+async function upsertRosterRows(rows) {
+  const { error } = await supabase
+    .from('roster_transactions')
+    .upsert(rows, { onConflict: 'employee_id, date, slot_type' });
+  return error || null;
+}
+
+/**
+ * Replace whole cells ({ employee_id, date, transactions }, the /api/roster/bulk
+ * SAVE_CELLS shape) with the service client, in the same safe order as the API:
+ * upsert the new rows first, then delete that cell's rows whose slot_type is not in
+ * the new set (legacy NULL slot_type included). A cell whose rows all fail validation
+ * is left untouched (never emptied). Returns the upsert error (or null); a failed
+ * stale-row delete is logged only, like before.
+ */
+async function writeRosterCells(cells, catalog) {
+  const normalized = [];
+  for (const c of cells || []) {
+    const bySlot = new Map();
+    for (const t of c.transactions || []) {
+      try {
+        const row = normalizeRosterRow({ ...t, employee_id: c.employee_id, date: c.date }, catalog);
+        bySlot.set(row.slot_type, row);
+      } catch (err) {
+        if (!(err instanceof RosterValidationError)) throw err;
+        console.error('Roster row skipped:', err.message);
+      }
+    }
+    if (bySlot.size > 0) normalized.push(Array.from(bySlot.values()));
+  }
+
+  const allRows = normalized.flat();
+  if (allRows.length === 0) return null;
+  const error = await upsertRosterRows(allRows);
+  if (error) return error;
+
+  for (const rows of normalized) {
+    const { employee_id, date } = rows[0];
+    const keep = new Set(rows.map(r => r.slot_type));
+    const { data: existing, error: exErr } = await supabase
+      .from('roster_transactions')
+      .select('id, slot_type')
+      .eq('employee_id', employee_id)
+      .eq('date', date);
+    if (exErr) {
+      console.error('Reading cell rows failed:', exErr);
+      continue;
+    }
+    const staleIds = (existing || []).filter(r => !keep.has(r.slot_type)).map(r => r.id);
+    if (staleIds.length === 0) continue;
+    const { error: delErr } = await supabase.from('roster_transactions').delete().in('id', staleIds);
+    if (delErr) console.error('Removing stale slots of a cell failed:', delErr);
+  }
+  return null;
+}
+
+/**
+ * Whole day off for one employee (the leaver cell of utils/leaveRoster): exactly one
+ * MAIN OFF row; any other slot of that day (SPLIT / OVERTIME) is removed.
+ */
+async function markDayOff(employeeId, date, catalog) {
+  const { cells } = buildLeaveCells({ leaverId: employeeId, dateStr: date, shifts: catalog });
+  return writeRosterCells(cells, catalog);
+}
+
 /** Monday-Sunday of next week (Bangkok), the range AUTO_GENERATE fills. */
 export function nextRosterWeek(startDateStr) {
-  const targetMon = startDateStr
-    ? parseISO(startDateStr)
-    : startOfWeek(addDays(addHours(new Date(), 7), 7), { weekStartsOn: 1 });
-  return { targetMon, targetSun: addDays(targetMon, 6) };
+  const monStr = startDateStr
+    ? String(startDateStr).slice(0, 10)
+    : addDaysStr(mondayOfWeek(bkkDateStr()), 7);
+  // parseISO of a date-only string is local midnight, so format() gives back the same date.
+  return { targetMon: parseISO(monStr), targetSun: parseISO(addDaysStr(monStr, 6)) };
 }
 
 export function autoGenerateSummaryText(targetMon, targetSun) {
   return `จัดตารางสัปดาห์หน้าอัตโนมัติ (${format(targetMon, 'dd/MM')} - ${format(targetSun, 'dd/MM')})
-ยูซุจะสร้างกะงานใหม่ทับตารางเดิมของสัปดาห์นั้น นำเข้าใบลาที่อนุมัติแล้ว และบันทึกเป็นแบบร่าง (Draft)
+ยูซุจะสร้างกะงานใหม่ทับตารางเดิมของสัปดาห์นั้น และนำเข้าใบลาที่อนุมัติแล้ว
 กดยืนยันเพื่อสร้างครับ`;
 }
 
@@ -65,12 +169,27 @@ export function buildRosterConfirmMessage(summaryText, isBossUser, postbackData)
   return { type: 'flex', altText: isBossUser ? '👑 บอสสั่งแก้ตาราง' : '📝 ยืนยันข้อมูลตารางงาน', contents: confirmFlex };
 }
 
-// Roster calendar cell colours, brand v2: plum marks a working shift, a plum fill marks
-// the heavy double shift, cream with charcoal or neutral text marks leave and days off.
-// Each shift keeps its own short label, so colour does not have to tell them apart.
-function getCellColorsAndLabels(empShift, isOff, leaveRequest) {
-  const work = { bg: BRAND.paper2, borderColor: BRAND.rule, textColor: BRAND.plum };
+// Roster calendar cell colours. LINE Flex needs hex: they come from the same
+// SHIFT_COLORS entry the web uses (utils/shiftCatalog, `hex`), so web and LINE share
+// one colour source. Each cell also carries the catalog shift name.
+const CELL_WORK = { bg: BRAND.paper2, borderColor: BRAND.rule, textColor: BRAND.plum };
 
+/** Flex cell style for a catalog colour id; CELL_WORK when that colour has no hex */
+function cellStyleForColor(colorId) {
+  const hex = shiftColorClasses(colorId)?.hex;
+  if (!hex || !hex.bg) return CELL_WORK;
+  return { bg: hex.bg, borderColor: hex.border || hex.bg, textColor: hex.text || CELL_WORK.textColor };
+}
+
+/** Short cell label: the catalog name; a time with no catalog shift shows as "HH-HH" */
+function cellSlotLabel(slot) {
+  const unnamed = !slot.shift && slot.hasTime && slot.name === `กะ ${slot.start}–${slot.end}`;
+  if (unnamed) return `${slot.start.slice(0, 2)}-${slot.end.slice(0, 2)}`;
+  return slot.name || 'กะ';
+}
+
+/** One calendar cell for one employee-day. `slots` = effectiveDaySlots of that day. */
+function getCellColorsAndLabels(slots, leaveRequest) {
   if (leaveRequest) {
     let label = 'ลา';
     let time1 = 'ลาหยุด';
@@ -86,67 +205,21 @@ function getCellColorsAndLabels(empShift, isOff, leaveRequest) {
       time1 = 'ลากิจ';
     }
 
-    return {
-      bg: BRAND.cream,
-      borderColor: BRAND.rule,
-      textColor: BRAND.charcoal,
-      label,
-      timeLine1: time1,
-      timeLine2: ''
-    };
+    return { bg: BRAND.cream, borderColor: BRAND.rule, textColor: BRAND.charcoal, text: `${label}\n${time1}` };
   }
 
-  if (isOff || !empShift || empShift.name === 'OFF') {
-    return {
-      bg: BRAND.cream,
-      borderColor: BRAND.rule,
-      textColor: BRAND.neutral,
-      label: 'OFF',
-      timeLine1: 'หยุด',
-      timeLine2: ''
-    };
+  const working = (slots || []).filter(s => !s.isOff);
+  if (working.length === 0) {
+    return { bg: BRAND.cream, borderColor: BRAND.rule, textColor: BRAND.neutral, text: 'OFF\nหยุด' };
   }
 
-  const name = empShift.name || 'Custom';
-  const start = empShift.start_time?.slice(0, 5) || '';
-  const end = empShift.end_time?.slice(0, 5) || '';
+  const style = cellStyleForColor((primarySlot(working) || working[0]).color);
+  // One slot keeps the old 3-line cell (name / start / end); several slots list each one.
+  const text = working.length === 1
+    ? [cellSlotLabel(working[0]), working[0].start, working[0].end].filter(Boolean).join('\n')
+    : working.map(s => [cellSlotLabel(s), s.hasTime ? `${s.start}-${s.end}` : ''].filter(Boolean).join('\n')).join('\n');
 
-  // Check presets
-  if (name.includes('เช้า') || (start === '10:00' && end === '18:00')) {
-    return { ...work, label: 'เช้า', timeLine1: start, timeLine2: end };
-  }
-  if (name.includes('ค่ำ') || name.includes('ดึก') || (start === '16:30' && end === '00:30')) {
-    return { ...work, label: 'ค่ำ', timeLine1: start, timeLine2: end };
-  }
-  if (name.includes('ควบ') || (start === '10:00' && end === '00:30')) {
-    return { bg: BRAND.plum, borderColor: BRAND.plum, textColor: BRAND.cream, label: 'ควบ', timeLine1: start, timeLine2: end };
-  }
-  if (name.toLowerCase().includes('haus') || (start === '18:00' && end === '22:30')) {
-    return { ...work, label: 'HAUS', timeLine1: start, timeLine2: end };
-  }
-  if (name.toLowerCase().includes('chef') || (start === '10:00' && end === '20:30')) {
-    return { ...work, label: 'CHEF', timeLine1: start, timeLine2: end };
-  }
-  if (name.includes('ผู้ช่วยครัว') || (start === '12:30' && end === '23:30')) {
-    return { ...work, label: 'ครัว', timeLine1: start, timeLine2: end };
-  }
-  if (name.includes('กลาง') || (start === '12:00' && end === '20:00') || (start === '12:00' && end === '21:00') || (start === '11:00' && end === '20:00')) {
-    return { ...work, label: 'กลาง', timeLine1: start, timeLine2: end };
-  }
-
-  // Smart fallback for custom presets and custom times (e.g. 12-21 instead of Custom S)
-  const customLabel = (start && end)
-    ? `${start.slice(0, 2)}-${end.slice(0, 2)}`
-    : (name.toLowerCase().startsWith('custom') ? 'กะ' : name.slice(0, 6));
-
-  return {
-    bg: BRAND.paper2,
-    borderColor: BRAND.rule,
-    textColor: BRAND.charcoal,
-    label: customLabel || 'กะ',
-    timeLine1: start,
-    timeLine2: end
-  };
+  return { ...style, text };
 }
 
 function formatLeaveRequestBubble(l, isHistory = false, showReason = false) {
@@ -301,9 +374,9 @@ function formatLeaveRequestBubble(l, isHistory = false, showReason = false) {
 }
 
 export async function generateStCalendarFlex(start) {
-  const today = addHours(new Date(), 7);
-  const startOfThisWeek = startOfWeek(today, { weekStartsOn: 1 });
-  const isNextWeek = format(start, 'yyyy-MM-dd') > format(startOfThisWeek, 'yyyy-MM-dd');
+  // `start` is a local-midnight Date (parseISO of 'YYYY-MM-DD') or a 'YYYY-MM-DD' string.
+  const startStr = typeof start === 'string' ? start.slice(0, 10) : format(start, 'yyyy-MM-dd');
+  const isNextWeek = startStr > mondayOfWeek(bkkDateStr());
 
   // 1. Fetch active employees
   const { data: employees, error: empErr } = await supabase
@@ -339,41 +412,37 @@ export async function generateStCalendarFlex(start) {
   const shortDays = ["อา.", "จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส."];
 
   for (let i = 0; i < 7; i++) {
-      const currentDay = addDays(start, i);
-      const dateStr = format(currentDay, 'yyyy-MM-dd');
+      const dateStr = addDaysStr(startStr, i);
       dateStrings.push(dateStr);
       daysHeader.push({
-          day: shortDays[currentDay.getDay()],
-          date: format(currentDay, 'dd/MM')
+          day: shortDays[templateDow(dateStr)],
+          date: `${dateStr.slice(8, 10)}/${dateStr.slice(5, 7)}`
       });
   }
 
-  const [txRes, leaveRes] = await Promise.all([
+  // Roster rows of every status; days without any row fall back to the weekly template.
+  const [txRes, leaveRes, schedRes, catalog] = await Promise.all([
       supabase
           .from('roster_transactions')
-          .select(`
-              employee_id,
-              date,
-              is_off,
-              slot_type,
-              custom_start_time,
-              custom_end_time,
-              shifts(id, name, start_time, end_time)
-          `)
-          .in('date', dateStrings)
-          .eq('status', 'PUBLISHED'),
+          .select('employee_id, date, is_off, slot_type, shift_id, custom_start_time, custom_end_time')
+          .in('date', dateStrings),
       supabase
           .from('leave_requests')
           .select('id, employee_id, leave_date, leave_type, reason, status')
           .in('leave_date', dateStrings)
-          .eq('status', 'approved')
+          .eq('status', 'approved'),
+      supabase
+          .from('employee_schedules')
+          .select('employee_id, day_of_week, shift_id, is_off'),
+      loadShiftCatalog()
   ]);
 
   const transactions = txRes.data;
   const weekLeaves = leaveRes.data;
+  const templates = schedRes.data || [];
 
   // Map transactions and leave requests by employee_id and date
-  const txMap = {}; // employee_id -> dateStr -> tx
+  const txMap = {}; // employee_id -> dateStr -> [tx, ...] (MAIN + SPLIT/OT)
   const leaveMap = {}; // employee_id -> dateStr -> leaveObj
   employees.forEach(emp => {
       txMap[emp.id] = {};
@@ -383,7 +452,8 @@ export async function generateStCalendarFlex(start) {
   if (transactions) {
       transactions.forEach(tx => {
           if (txMap[tx.employee_id]) {
-              txMap[tx.employee_id][tx.date] = tx;
+              if (!txMap[tx.employee_id][tx.date]) txMap[tx.employee_id][tx.date] = [];
+              txMap[tx.employee_id][tx.date].push(tx);
           }
       });
   }
@@ -396,47 +466,26 @@ export async function generateStCalendarFlex(start) {
       });
   }
 
-  // 3. Build roster map: employeeId -> dateStr -> shift info
+  // 3. Build roster map: employeeId -> dateStr -> slots (every slot of the day)
   const rosterMap = {};
   employees.forEach(emp => {
       rosterMap[emp.id] = {};
       dateStrings.forEach(dateStr => {
-          const tx = txMap[emp.id]?.[dateStr];
-          if (!tx || tx.is_off) {
-              rosterMap[emp.id][dateStr] = { is_off: true, shift: { name: 'OFF' } };
-          } else {
-              const shiftData = tx.shifts ? { ...tx.shifts } : { name: "Custom Shift" };
-              if (tx.custom_start_time) shiftData.start_time = tx.custom_start_time;
-              if (tx.custom_end_time) shiftData.end_time = tx.custom_end_time;
-
-              if (shiftData.name === "Custom Shift" && shiftData.start_time && shiftData.end_time) {
-                  const startClean = shiftData.start_time.slice(0, 5);
-                  const endClean = shiftData.end_time.slice(0, 5);
-                  if (startClean === '12:30' && endClean === '23:30') {
-                      shiftData.name = 'ผู้ช่วยครัว';
-                  } else if (startClean === '18:00' && endClean === '22:30') {
-                      shiftData.name = 'INTHEHAUS';
-                  } else if (startClean === '10:00' && endClean === '20:30') {
-                      shiftData.name = 'CHEF';
-                  } else if (startClean === '12:00' && endClean === '20:00') {
-                      shiftData.name = 'กลางกะ';
-                  }
-              }
-
-              rosterMap[emp.id][dateStr] = {
-                  is_off: false,
-                  shift: shiftData
-              };
-          }
+          rosterMap[emp.id][dateStr] = effectiveDaySlots({
+              txs: txMap[emp.id]?.[dateStr] || [],
+              template: templateRowFor(templates, emp.id, dateStr),
+              shifts: catalog
+          });
       });
   });
+  const worksOn = (empId, dateStr) => (rosterMap[empId]?.[dateStr] || []).some(s => !s.isOff);
 
   // Separate employees into working vs off/on-leave all week
   const workingEmployees = [];
   const offOrLeaveEmployees = [];
 
   employees.forEach(emp => {
-      const workingDaysCount = dateStrings.filter(d => !rosterMap[emp.id][d]?.is_off).length;
+      const workingDaysCount = dateStrings.filter(d => worksOn(emp.id, d)).length;
       const isSuspended = emp.employment_status === 'Suspended';
 
       if (workingDaysCount > 0 && !isSuspended) {
@@ -521,10 +570,8 @@ export async function generateStCalendarFlex(start) {
           ];
 
           dateStrings.forEach(dateStr => {
-              const empShift = rosterMap[emp.id][dateStr];
-              const isOff = !empShift || empShift.is_off;
               const leaveReq = leaveMap[emp.id]?.[dateStr];
-              const cell = getCellColorsAndLabels(empShift?.shift, isOff, leaveReq);
+              const cell = getCellColorsAndLabels(rosterMap[emp.id][dateStr], leaveReq);
 
               empRowContents.push({
                   type: 'box',
@@ -541,7 +588,7 @@ export async function generateStCalendarFlex(start) {
                   contents: [
                       {
                           type: 'text',
-                          text: `${cell.label}\n${cell.timeLine1}${cell.timeLine2 ? '\n' + cell.timeLine2 : ''}`,
+                          text: cell.text,
                           wrap: true,
                           align: 'center',
                           gravity: 'center',
@@ -778,10 +825,8 @@ export async function handleRosterCommand(event, client, text, rawText, userId) 
   }
 
   if (text === 'stcalendar' || text === 'ตารางทั้งสัปดาห์' || text === 'วีคนี้' || text.includes('calendar')) {
-    const today = addHours(new Date(), 7);
-    const tomorrow = addDays(today, 1);
-    const start = startOfWeek(tomorrow, { weekStartsOn: 1 }); // Monday of tomorrow's week
-    
+    const start = mondayOfWeek(addDaysStr(bkkDateStr(), 1)); // Monday of tomorrow's week (Bangkok)
+
     const flexMsg = await generateStCalendarFlex(start);
     if (!flexMsg) {
         await client.replyMessage(event.replyToken, { type: 'text', text: 'เกิดข้อผิดพลาดในการดึงข้อมูลตารางงานจากระบบครับ' });
@@ -793,9 +838,10 @@ export async function handleRosterCommand(event, client, text, rawText, userId) 
   }
 
   if (isRosterQuery(text)) {
-    const targetDate = text.includes('พรุ่งนี้') ? startOfTomorrow() : addHours(new Date(), 7);
-    const dateStr = format(targetDate, 'dd/MM/yyyy');
-    const roster = await getEffectiveRoster(targetDate);
+    const todayStr = bkkDateStr();
+    const targetDateStr = text.includes('พรุ่งนี้') ? addDaysStr(todayStr, 1) : todayStr;
+    const dateStr = `${targetDateStr.slice(8, 10)}/${targetDateStr.slice(5, 7)}/${targetDateStr.slice(0, 4)}`;
+    const roster = await getEffectiveRoster(targetDateStr);
 
     if (roster.length === 0) {
       await client.replyMessage(event.replyToken, { type: 'text', text: `📅 ตารางงานวันที่ ${dateStr}\n\nยังไม่มีรายงานการลงเวลาเข้างานของทีมงานในระบบครับ` });
@@ -814,7 +860,7 @@ export async function handleRosterCommand(event, client, text, rawText, userId) 
         if (emp.attendance?.check_in) {
           statusTag = 'IN';
           statusColor = BRAND.plum;
-          actualTimeStr = format(addHours(new Date(emp.attendance.check_in), 7), "HH:mm");
+          actualTimeStr = bkkHHMM(emp.attendance.check_in);
 
           if (shiftStart && minutesAfter(actualTimeStr, shiftStart) > LATE_GRACE_MINUTES) {
             statusColor = BRAND.errorRed;
@@ -832,8 +878,8 @@ export async function handleRosterCommand(event, client, text, rawText, userId) 
           contents: [
             { type: 'text', text: STATUS_LABEL[statusTag], flex: 2, size: 'xs', weight: 'bold', color: statusColor },
             { type: 'text', text: `${emp.nickname || emp.name || '-'}`, flex: 3, size: 'xs', weight: 'bold', color: BRAND.charcoal, wrap: true },
-            { type: 'text', text: emp.shift?.name || 'Custom', flex: 2, size: 'xxs', color: BRAND.neutral, align: 'center', wrap: true },
-            { type: 'text', text: emp.is_off ? 'หยุด' : actualTimeStr ? `${actualTimeStr} (${shiftStart || '-'})` : (shiftStart && shiftEnd ? `${shiftStart}-${shiftEnd}` : '-'), flex: 3, size: 'xs', align: 'end', color: (statusTag === 'LATE') ? BRAND.errorRed : (emp.isOverride ? BRAND.plum : BRAND.charcoal) }
+            { type: 'text', text: emp.shift?.name || '-', flex: 2, size: 'xxs', color: BRAND.neutral, align: 'center', wrap: true },
+            { type: 'text', text: emp.is_off ? 'หยุด' : actualTimeStr ? `${actualTimeStr} (${shiftStart || '-'})` : (shiftStart && shiftEnd ? `${shiftStart}-${shiftEnd}` : '-'), flex: 3, size: 'xs', align: 'end', color: (statusTag === 'LATE') ? BRAND.errorRed : BRAND.charcoal }
           ]
         });
       });
@@ -1040,7 +1086,7 @@ export async function handleRosterPostback(event, client, action, queryParams, u
         });
         await client.replyMessage(event.replyToken, {
           type: 'text',
-          text: `🤖 ยูซุจัดตารางสัปดาห์หน้า (${format(targetMon, 'dd/MM')} - ${format(targetSun, 'dd/MM')}) เรียบร้อยแล้วครับ!\n\n• จัดกะงานทั้งหมด: ${genResult.totalSlots} กะ\n• นำเข้าใบลาอนุมัติ: ${genResult.leavesApplied.length} รายการ\n• บันทึกเป็นแบบร่าง (Draft) ในระบบแล้วครับ\n\nบอสสามารถเข้าไปดูและปรับแก้บางจุดบนเว็บได้เลยครับ:\nhttps://inthehaus-hr.vercel.app/admin/roster`
+          text: `🤖 ยูซุจัดตารางสัปดาห์หน้า (${format(targetMon, 'dd/MM')} - ${format(targetSun, 'dd/MM')}) เรียบร้อยแล้วครับ!\n\n• จัดกะงานทั้งหมด: ${genResult.totalSlots} กะ\n• นำเข้าใบลาอนุมัติ: ${genResult.leavesApplied.length} รายการ\n• บันทึกลงตารางงานในระบบแล้วครับ\n\nบอสสามารถเข้าไปดูและปรับแก้บางจุดบนเว็บได้เลยครับ:\nhttps://inthehaus-hr.vercel.app/admin/roster`
         });
         return true;
       }
@@ -1072,6 +1118,7 @@ export async function handleRosterPostback(event, client, action, queryParams, u
         return true;
       }
 
+      const catalog = await loadShiftCatalog();
       const { data: request, error: reqErr } = await supabase.from('roster_requests').insert({
         type: payload.type,
         requester_id: (await getEmployeeByLineId(userId))?.id || targetEmpId,
@@ -1084,23 +1131,37 @@ export async function handleRosterPostback(event, client, action, queryParams, u
         manager_id: isBoss ? (await getEmployeeByLineId(userId))?.id : null
       }).select().single();
 
-      if (reqErr) throw reqErr;
+      // roster_requests is a legacy log: a boss's roster write goes ahead without it.
+      // A staff request needs the row (its id is on the approve button), so that still fails.
+      if (reqErr) {
+        if (!isBoss) throw reqErr;
+        console.error('roster_requests insert failed (continuing with the roster write):', reqErr);
+      }
 
       if (isBoss) {
+        let writeErr;
         if (payload.type === 'LEAVE') {
-          await supabase.from('roster_transactions').upsert({ employee_id: targetEmpId, date: payload.date, is_off: true, slot_type: 'MAIN', status: 'PUBLISHED' }, { onConflict: 'employee_id, date, slot_type' });
+          writeErr = await markDayOff(targetEmpId, payload.date, catalog);
         } else {
-          await supabase.from('roster_transactions').upsert({ 
-            employee_id: targetEmpId, 
-            date: payload.date, 
-            shift_id: payload.details?.shift_id || null,
-            custom_start_time: payload.details?.start_time || null,
-            custom_end_time: payload.details?.end_time || null,
-            slot_type: 'MAIN',
-            is_off: false,
-            status: 'PUBLISHED'
-          }, { onConflict: 'employee_id, date, slot_type' });
+          let row;
+          try {
+            row = normalizeRosterRow({
+              employee_id: targetEmpId,
+              date: payload.date,
+              slot_type: 'MAIN',
+              shift_id: knownShiftId(payload.details?.shift_id, catalog),
+              custom_start_time: payload.details?.start_time || null,
+              custom_end_time: payload.details?.end_time || null,
+              is_off: false
+            }, catalog);
+          } catch (err) {
+            if (!(err instanceof RosterValidationError)) throw err;
+            await client.replyMessage(event.replyToken, { type: 'text', text: `บันทึกตารางไม่ได้ครับ: ${err.message}` });
+            return true;
+          }
+          writeErr = await upsertRosterRows([row]);
         }
+        if (writeErr) throw writeErr;
         await client.replyMessage(event.replyToken, { type: 'text', text: `✅ ดำเนินการอัปเดตตารางเวลาของ "${targetNickname}" เรียบร้อยตามคำสั่งของผู้บริหารแล้วครับ` });
       } else {
         const approvalFlex = {
@@ -1189,19 +1250,31 @@ export async function handleRosterPostback(event, client, action, queryParams, u
     if (req && req.status === 'PENDING') {
       await supabase.from('roster_requests').update({ status: 'APPROVED', manager_id: (await getEmployeeByLineId(userId))?.id }).eq('id', requestId);
       
+      const catalog = await loadShiftCatalog();
+      let writeErr = null;
       if (req.type === 'LEAVE') {
-        await supabase.from('roster_transactions').upsert({ employee_id: req.requester_id, date: req.target_date, is_off: true, slot_type: 'MAIN', status: 'PUBLISHED' }, { onConflict: 'employee_id, date, slot_type' });
+        writeErr = await markDayOff(req.requester_id, req.target_date, catalog);
       } else {
-        await supabase.from('roster_transactions').upsert({ 
-          employee_id: req.requester_id, 
-          date: req.target_date, 
-          shift_id: req.new_shift_id,
-          custom_start_time: req.custom_start_time,
-          custom_end_time: req.custom_end_time,
-          is_off: false,
-          slot_type: 'MAIN',
-          status: 'PUBLISHED'
-        }, { onConflict: 'employee_id, date, slot_type' });
+        try {
+          const row = normalizeRosterRow({
+            employee_id: req.requester_id,
+            date: req.target_date,
+            slot_type: 'MAIN',
+            shift_id: knownShiftId(req.new_shift_id, catalog),
+            custom_start_time: req.custom_start_time,
+            custom_end_time: req.custom_end_time,
+            is_off: false
+          }, catalog);
+          writeErr = await upsertRosterRows([row]);
+        } catch (err) {
+          if (!(err instanceof RosterValidationError)) throw err;
+          writeErr = err;
+        }
+      }
+      if (writeErr) {
+        console.error('approve_roster write failed:', writeErr);
+        await client.replyMessage(event.replyToken, { type: 'text', text: 'อัปเดตตารางงานไม่สำเร็จ ลองใหม่อีกครั้งครับ' });
+        return true;
       }
       await client.replyMessage(event.replyToken, { type: 'text', text: '✅ การอนุมัติเสร็จสมบูรณ์ ระบบทำการอัปเดตตารางงานเรียบร้อยครับ' });
     }
@@ -1258,92 +1331,46 @@ export async function handleRosterPostback(event, client, action, queryParams, u
       return true;
     }
 
-    // 3. ถ้าอนุมัติ ให้ทำ roster_transactions และ roster_overrides
+    // 3. ถ้าอนุมัติ: คนลาเป็นวันหยุด และคนแทนรับกะเดิมของคนลา
     if (newStatus === 'approved') {
+      const catalog = await loadShiftCatalog();
       for (const req of pendingLeaves) {
-        // 3.1 Mark leaving employee as OFF
-        await supabase.from('roster_overrides').upsert({
-          employee_id: req.employee_id,
-          date: req.leave_date,
-          is_off: true
-        });
-
-        await supabase.from('roster_transactions').upsert({
-          employee_id: req.employee_id,
-          date: req.leave_date,
-          is_off: true,
-          slot_type: 'MAIN',
-          status: 'PUBLISHED'
-        }, { onConflict: 'employee_id, date, slot_type' });
-
-        // 3.2 If there is a replacement, assign the leaving employee's shift to them
+        // 3.1 Read the leaver's slots of that day BEFORE anything is written
+        //     (roster rows first, else the weekly template, Sunday = 0).
+        let leaverRows = [];
+        let leaverTemplate = null;
         if (req.replacement_employee_id) {
-          let originalShiftId = null;
-          let originalStart = null;
-          let originalEnd = null;
-
-          // Query original shift from roster_transactions
-          const { data: tx } = await supabase
-            .from('roster_transactions')
-            .select('shift_id, custom_start_time, custom_end_time')
-            .eq('employee_id', req.employee_id)
-            .eq('date', req.leave_date)
-            .eq('slot_type', 'MAIN')
-            .eq('status', 'PUBLISHED')
-            .eq('is_off', false)
-            .maybeSingle();
-
-          if (tx && tx.shift_id) {
-            originalShiftId = tx.shift_id;
-            originalStart = tx.custom_start_time;
-            originalEnd = tx.custom_end_time;
-          } else {
-            // Fallback: Check template schedule
-            const dayOfWeek = new Date(req.leave_date).getDay();
-            const { data: sched } = await supabase
-              .from('employee_schedules')
-              .select('shift_id')
+          const [{ data: leaverTxs, error: txErr }, { data: scheds, error: schedErr }] = await Promise.all([
+            supabase
+              .from('roster_transactions')
+              .select('*')
               .eq('employee_id', req.employee_id)
-              .eq('day_of_week', dayOfWeek)
-              .eq('is_off', false)
-              .maybeSingle();
-
-            if (sched && sched.shift_id) {
-              originalShiftId = sched.shift_id;
-              const { data: shiftObj } = await supabase
-                .from('shifts')
-                .select('start_time, end_time')
-                .eq('id', sched.shift_id)
-                .single();
-              if (shiftObj) {
-                originalStart = shiftObj.start_time;
-                originalEnd = shiftObj.end_time;
-              }
-            }
-          }
-
-          if (originalShiftId) {
-            await supabase.from('roster_overrides').upsert({
-              employee_id: req.replacement_employee_id,
-              date: req.leave_date,
-              shift_id: originalShiftId,
-              is_off: false,
-              custom_start_time: originalStart,
-              custom_end_time: originalEnd
-            });
-
-            await supabase.from('roster_transactions').upsert({
-              employee_id: req.replacement_employee_id,
-              date: req.leave_date,
-              shift_id: originalShiftId,
-              is_off: false,
-              custom_start_time: originalStart,
-              custom_end_time: originalEnd,
-              slot_type: 'MAIN',
-              status: 'PUBLISHED'
-            }, { onConflict: 'employee_id, date, slot_type' });
-          }
+              .eq('date', req.leave_date),
+            supabase
+              .from('employee_schedules')
+              .select('employee_id, day_of_week, shift_id, is_off')
+              .eq('employee_id', req.employee_id)
+              .eq('day_of_week', templateDow(req.leave_date))
+          ]);
+          if (txErr) console.error('Leaver roster fetch error:', txErr);
+          if (schedErr) console.error('Leaver template fetch error:', schedErr);
+          leaverRows = leaverTxs || [];
+          leaverTemplate = templateRowFor(scheds || [], req.employee_id, req.leave_date);
         }
+
+        // 3.2 One rule (utils/leaveRoster): leaver → one OFF row; replacement → the
+        //     leaver's working slots. Written as whole cells (upsert, then stale slots).
+        const { cells, note } = buildLeaveCells({
+          leaverId: req.employee_id,
+          replacementId: req.replacement_employee_id || null,
+          dateStr: req.leave_date,
+          leaverRows,
+          leaverTemplate,
+          shifts: catalog
+        });
+        if (note) console.warn(`Leave ${req.id}: ${note}`);
+        const writeErr = await writeRosterCells(cells, catalog);
+        if (writeErr) console.error('Leave roster write failed:', writeErr);
       }
     }
 

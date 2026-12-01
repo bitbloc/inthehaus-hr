@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { supabase } from '../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
-import { format } from 'date-fns';
+import { LATE_GRACE_MINUTES, minutesAfter } from '@/utils/attendance';
+import { bkkDateStr, bkkHHMM, effectiveDaySlots, isDayOff, primarySlot, templateDow, templateRowFor } from '@/utils/shiftCatalog';
 import { BRAND } from '@/utils/brand';
 
 // Card text carries no emoji icons (brand v2).
@@ -24,23 +25,12 @@ export async function POST(request) {
     const { searchParams } = new URL(request.url);
     const manualDate = searchParams.get('date'); // YYYY-MM-DD
 
-    const now = manualDate ? new Date(manualDate) : new Date();
-    const bangkokOffset = 7 * 60 * 60 * 1000;
-
-    let startOfDayUTC, endOfDayUTC, dateStr;
-
-    if (manualDate) {
-      dateStr = manualDate;
-      const targetDate = new Date(manualDate);
-      startOfDayUTC = new Date(targetDate.getTime() - bangkokOffset);
-    } else {
-      const nowBkk = new Date(now.getTime() + bangkokOffset);
-      dateStr = format(nowBkk, 'yyyy-MM-dd');
-      nowBkk.setUTCHours(0, 0, 0, 0);
-      startOfDayUTC = new Date(nowBkk.getTime() - bangkokOffset);
-    }
-
-    endOfDayUTC = new Date(startOfDayUTC.getTime() + 24 * 60 * 60 * 1000);
+    // Business day in Asia/Bangkok. Window = Bangkok midnight → next midnight for
+    // check-ins; check-outs of the same business day may land up to 05:00 next day.
+    const dateStr = (manualDate && /^\d{4}-\d{2}-\d{2}$/.test(manualDate)) ? manualDate : bkkDateStr();
+    const startOfDayUTC = new Date(`${dateStr}T00:00:00+07:00`);
+    const endOfDayUTC = new Date(startOfDayUTC.getTime() + 24 * 60 * 60 * 1000);
+    const checkoutCutoffUTC = new Date(endOfDayUTC.getTime() + 5 * 60 * 60 * 1000);
 
     // 2. Fetch Weather (Bangkok)
     let weatherQuote = "วันนี้อากาศดี ขอให้พักผ่อนอย่างมีความสุขครับ 🌙";
@@ -61,21 +51,23 @@ export async function POST(request) {
       }
     } catch (e) { console.error("Weather fetch failed", e); }
 
-    // 3. ดึง Roster Transactions ของวันนี้ (Single Source of Truth)
-    const { data: rosterTxs } = await supabase
-      .from('roster_transactions')
-      .select('employee_id, shift_id, custom_start_time, custom_end_time, is_off, status, shifts(name, start_time, end_time)')
-      .eq('date', dateStr)
-      .eq('status', 'PUBLISHED');
+    // 3. ตารางงานของวันนี้: roster (ทุกสถานะ) → ถ้าไม่มี ใช้ตารางประจำสัปดาห์ (อาทิตย์ = 0)
+    const [{ data: rosterTxs }, { data: templates }, { data: catalog }] = await Promise.all([
+      supabase.from('roster_transactions').select('*').eq('date', dateStr),
+      supabase.from('employee_schedules').select('employee_id, day_of_week, shift_id, is_off').eq('day_of_week', templateDow(dateStr)),
+      supabase.from('shifts').select('*')
+    ]);
 
-    const scheduledShiftMap = new Map();
+    const txsByEmp = new Map();
     (rosterTxs || []).forEach(tx => {
-      scheduledShiftMap.set(tx.employee_id, {
-        shiftName: tx.shifts?.name || (tx.is_off ? 'OFF' : 'กะงาน'),
-        startTime: tx.custom_start_time || tx.shifts?.start_time,
-        endTime: tx.custom_end_time || tx.shifts?.end_time,
-        isOff: tx.is_off
-      });
+      const key = String(tx.employee_id);
+      if (!txsByEmp.has(key)) txsByEmp.set(key, []);
+      txsByEmp.get(key).push(tx);
+    });
+    const slotsFor = (empId) => effectiveDaySlots({
+      txs: txsByEmp.get(String(empId)) || [],
+      template: templateRowFor(templates || [], empId, dateStr),
+      shifts: catalog || []
     });
 
     // 4. Fetch logs ของวันเป้าหมาย
@@ -83,7 +75,7 @@ export async function POST(request) {
       .from('attendance_logs')
       .select('*, employees(id, name, nickname, position, photo_url)')
       .gte('timestamp', startOfDayUTC.toISOString())
-      .lt('timestamp', endOfDayUTC.toISOString())
+      .lt('timestamp', checkoutCutoffUTC.toISOString())
       .order('timestamp', { ascending: true });
 
     if (error) throw error;
@@ -92,11 +84,18 @@ export async function POST(request) {
     const empMap = {};
     (logs || []).forEach(log => {
       const empId = log.employee_id;
+      const ts = new Date(log.timestamp);
+      const afterMidnight = ts >= endOfDayUTC;
+      // After midnight only a check-out closing a check-in of this business day counts.
+      if (afterMidnight && (log.action_type !== 'check_out' || !empMap[empId]?.checkIn)) return;
+
       const empPos = (log.employees?.position || '').toLowerCase();
       const isOwner = empPos.includes('owner') || empPos.includes('ceo');
 
       if (!empMap[empId]) {
-        const scheduled = scheduledShiftMap.get(empId);
+        const slots = slotsFor(empId);
+        const primary = primarySlot(slots);
+        const working = slots.filter(s => !s.isOff);
         empMap[empId] = {
           name: log.employees?.name || 'Unknown',
           nickname: log.employees?.nickname ? `(${log.employees.nickname})` : '',
@@ -104,20 +103,23 @@ export async function POST(request) {
           isOwner,
           checkIn: null,
           checkOut: null,
-          shift: scheduled?.shiftName || (isOwner ? 'เจ้าของร้าน' : 'กะพิเศษ'),
-          shiftStart: scheduled?.startTime,
-          shiftEnd: scheduled?.endTime,
-          isOff: scheduled?.isOff || false
+          shift: slots.length > 0
+            ? (working.length > 0
+              ? working.map(s => (s.hasTime ? `${s.label} ${s.timeLabel}` : s.label)).join(', ')
+              : slots[0].label)
+            : (isOwner ? 'เจ้าของร้าน' : 'กะพิเศษ'),
+          shiftStart: primary && !primary.isOff ? primary.start : null,
+          isOff: isDayOff(slots)
         };
       }
       if (log.action_type === 'check_in') {
-        if (!empMap[empId].checkIn || new Date(log.timestamp) < empMap[empId].checkIn) {
-          empMap[empId].checkIn = new Date(log.timestamp);
+        if (!empMap[empId].checkIn || ts < empMap[empId].checkIn) {
+          empMap[empId].checkIn = ts;
         }
       }
       if (log.action_type === 'check_out') {
-        if (!empMap[empId].checkOut || new Date(log.timestamp) > empMap[empId].checkOut) {
-          empMap[empId].checkOut = new Date(log.timestamp);
+        if (!empMap[empId].checkOut || ts > empMap[empId].checkOut) {
+          empMap[empId].checkOut = ts;
         }
       }
     });
@@ -126,12 +128,10 @@ export async function POST(request) {
     let presentCount = 0;
 
     Object.values(empMap).forEach(emp => {
+      // A check-out before the first check-in closes last night's shift, not today's
+      if (emp.checkIn && emp.checkOut && emp.checkOut < emp.checkIn) emp.checkOut = null;
       presentCount++;
-      const formatTime = (date) => {
-        if (!date) return '-';
-        const thDate = new Date(date.toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
-        return `${String(thDate.getHours()).padStart(2, '0')}:${String(thDate.getMinutes()).padStart(2, '0')}`;
-      };
+      const formatTime = (date) => (date ? bkkHHMM(date) : '-');
 
       const inTime = formatTime(emp.checkIn);
       const outTime = emp.checkOut ? formatTime(emp.checkOut) : '--:--';
@@ -154,14 +154,8 @@ export async function POST(request) {
       } else {
         // Late Check: เทียบกับเวลาเริ่มของกะจริงในวันนั้น
         if (emp.checkIn && emp.shiftStart) {
-          const [sh, sm] = emp.shiftStart.split(':').map(Number);
-          const checkInDate = new Date(emp.checkIn.toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
-          const checkInMinutes = checkInDate.getHours() * 60 + checkInDate.getMinutes();
-          const shiftStartMinutes = sh * 60 + sm;
-
-          // อลุ้มอล่วย 5 นาที
-          if (checkInMinutes > shiftStartMinutes + 5) {
-            const lateMins = checkInMinutes - shiftStartMinutes;
+          const lateMins = minutesAfter(bkkHHMM(emp.checkIn), emp.shiftStart);
+          if (lateMins > LATE_GRACE_MINUTES) {
             status = `สาย ${lateMins}น.`;
             color = BRAND.errorRed; // late
           }
@@ -187,7 +181,7 @@ export async function POST(request) {
     // 6. Construct Beautiful Flex Message
     const message = {
       type: 'flex',
-      altText: `🏁 สรุปยอดลงเวลาประจำวัน: ${new Date(startOfDayUTC.getTime() + bangkokOffset).toLocaleDateString('th-TH')}`,
+      altText: `🏁 สรุปยอดลงเวลาประจำวัน: ${startOfDayUTC.toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' })}`,
       contents: {
         type: 'bubble',
         size: 'mega',
@@ -199,7 +193,7 @@ export async function POST(request) {
           type: 'box', layout: 'vertical', paddingAll: 'lg', backgroundColor: BRAND.plum,
           contents: [
             { type: 'text', text: 'สรุปลงเวลาประจำวัน', weight: 'bold', size: 'xl', color: BRAND.cream, wrap: true },
-            { type: 'text', text: new Date(startOfDayUTC.getTime() + bangkokOffset).toLocaleDateString('th-TH', { timeZone: 'UTC', dateStyle: 'full' }), size: 'xs', color: BRAND.onPlum2, margin: 'sm', wrap: true }
+            { type: 'text', text: startOfDayUTC.toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok', dateStyle: 'full' }), size: 'xs', color: BRAND.onPlum2, margin: 'sm', wrap: true }
           ]
         },
         body: {
@@ -243,7 +237,7 @@ export async function POST(request) {
                   {
                     type: 'text',
                     text: line.duration ? `${plainText(line.shiftName) || '-'}, รวม ${line.duration}` : (plainText(line.shiftName) || '-'),
-                    size: 'xxs', color: BRAND.neutral, margin: 'xs'
+                    size: 'xxs', color: BRAND.neutral, margin: 'xs', wrap: true
                   }
                 ]
               }))

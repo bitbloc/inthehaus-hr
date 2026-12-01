@@ -2,7 +2,7 @@
 // They read live data instead of relying on context typed into the prompt.
 // None of them change anything: no stock deduction, no roster edits.
 
-import { format, addHours } from "date-fns";
+import { bkkDateStr } from "./shiftCatalog.js";
 import { supabase } from "../lib/supabaseClient.js";
 import { fetchStockItems, fetchLowStock } from "./stock_api.js";
 import { getEffectiveRoster } from "./roster.js";
@@ -18,7 +18,7 @@ export function bangkokHHmm(value) {
 }
 
 function bangkokToday() {
-    return format(addHours(new Date(), 7), "yyyy-MM-dd");
+    return bkkDateStr();
 }
 
 function cleanDate(date) {

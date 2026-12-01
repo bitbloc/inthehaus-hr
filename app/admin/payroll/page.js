@@ -5,8 +5,8 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../../lib/supabaseClient';
-import { calculatePayroll } from '../../../utils/payroll';
-import { format, startOfMonth, endOfMonth, addDays } from 'date-fns';
+import { computeMonthlyPayroll } from '../../../utils/payrollSummary';
+import { format } from 'date-fns';
 import { th } from 'date-fns/locale';
 import * as XLSX from 'xlsx';
 import { baht, hrs, awayFmt, WAGE_TH, ADJ_TH, adjReason, shiftText, statusInfo, isException, flagsOf } from '../../../utils/payrollLabels';
@@ -49,29 +49,10 @@ export default function PayrollDashboard() {
 
     async function fetchData() {
         setLoading(true);
-        const [year, month] = selectedMonth.split('-');
-        const startDate = startOfMonth(new Date(year, month - 1));
-        const endDate = endOfMonth(startDate);
-        const startStr = format(startDate, 'yyyy-MM-dd');
-        const endStr = format(endDate, 'yyyy-MM-dd');
-
-        const [empRes, shiftRes, transRes, logRes, schedRes, deductRes, configRes] = await Promise.all([
-            supabase.from('employees').select('*').order('id'),
-            supabase.from('shifts').select('*').order('start_time'),
-            supabase.from('roster_transactions').select('*').gte('date', startStr).lte('date', endStr),
-            // From the day before: a night shift on the last day of the previous month ends after midnight
-            supabase.from('attendance_logs').select('*').gte('timestamp', addDays(startDate, -1).toISOString()).lte('timestamp', addDays(endDate, 2).toISOString()).order('timestamp'),
-            supabase.from('employee_schedules').select('*'),
-            supabase.from('payroll_deductions').select('*').eq('month', selectedMonth),
-            supabase.from('payroll_config').select('*')
-        ]);
-
-        const payrollConfig = { hourly_rate: 50, ot_rate: 50 };
-        configRes.data?.forEach(c => { payrollConfig[c.key] = Number(c.value); });
-
-        if (empRes.data && transRes.data && logRes.data) {
-            setPayrollData(calculatePayroll(empRes.data, logRes.data, transRes.data, shiftRes.data || [], payrollConfig, deductRes.data || [], selectedMonth, schedRes.data || []));
-        }
+        // Same loader as the payroll report and the Haustable summary (utils/payrollSummary.js)
+        const { rows, error } = await computeMonthlyPayroll(supabase, selectedMonth);
+        if (error) console.error('Payroll load failed:', error);
+        else setPayrollData(rows);
         setLoading(false);
     }
 

@@ -332,6 +332,17 @@ ${dailyLogs || 'ไม่มีความเคลื่อนไหว'}
           actionData.date === 'YYYY-MM-DD' || 
           !actionData.type;
 
+        // The AI may only name a catalog shift: an unknown details.shift_id counts as missing.
+        if (actionData.details && actionData.details.shift_id !== undefined && actionData.details.shift_id !== null) {
+          const askedId = Number(actionData.details.shift_id);
+          let known = false;
+          if (Number.isInteger(askedId)) {
+            const { data: shiftRow } = await supabase.from('shifts').select('id').eq('id', askedId).maybeSingle();
+            known = !!shiftRow;
+          }
+          actionData.details.shift_id = known ? askedId : null;
+        }
+
         if (!hasPlaceholders) {
           const isBossUser = await checkIsBoss(userId);
           

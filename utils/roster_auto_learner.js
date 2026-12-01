@@ -1,15 +1,70 @@
 import { format, addDays, startOfWeek, parseISO, subWeeks, differenceInCalendarWeeks } from 'date-fns';
 import { supabase } from '../lib/supabaseClient.js';
+import { normalizeRosterRow, RosterValidationError, findShiftByTime, templateDow, hhmm, bkkDateStr } from './shiftCatalog.js';
 
 /**
  * ==============================================================================
  * ROSTER AUTO-LEARNING & SMART GENERATION ENGINE
  * ==============================================================================
- * Automatically learns recurring shift habits from historical published rosters,
+ * Automatically learns recurring shift habits from historical rosters,
  * factors in approved leaves & designated replacements, validates station coverage,
- * and generates clean weekly draft schedules so the manager only has to tweak
- * minor exceptions rather than manual keying.
+ * and generates a clean weekly schedule (written live: there is no draft stage)
+ * so the manager only has to tweak minor exceptions rather than manual keying.
+ *
+ * Weekday convention everywhere (employee_schedules.day_of_week): Sunday = 0 … Saturday = 6.
  */
+
+async function fetchShiftCatalog(db) {
+    const { data, error } = await db
+        .from('shifts')
+        .select('id, name, start_time, end_time, color, is_active');
+    if (error) {
+        throw new Error('Failed to fetch shift catalog: ' + error.message);
+    }
+    return data || [];
+}
+
+/** the ACTIVE catalog shift with this id, or null (hidden / unknown / empty id) */
+function activeShiftById(shifts, id) {
+    if (id === null || id === undefined || id === '') return null;
+    const s = (shifts || []).find(x => x && String(x.id) === String(id));
+    return s && s.is_active !== false ? s : null;
+}
+
+/**
+ * The working row a learned entry ({ shift_id, custom_start_time, custom_end_time })
+ * stands for in the CURRENT catalog:
+ *   - shift_id of an active shift → that shift with its catalog times (learned times ignored);
+ *   - else exactly one active shift with the learned times → that shift;
+ *   - else both learned times → a free-time row (shift_id null);
+ *   - else null (cannot be generated).
+ * So auto-generate never re-creates hidden shifts or stale times.
+ */
+export function catalogWorkRow(entry, shifts) {
+    const e = entry || {};
+    const active = activeShiftById(shifts, e.shift_id);
+    if (active) {
+        return { shift_id: active.id, custom_start_time: hhmm(active.start_time) || null, custom_end_time: hhmm(active.end_time) || null };
+    }
+    const start = hhmm(e.custom_start_time);
+    const end = hhmm(e.custom_end_time);
+    const match = findShiftByTime(shifts, start, end);
+    if (match) return { shift_id: match.id, custom_start_time: hhmm(match.start_time), custom_end_time: hhmm(match.end_time) };
+    if (start && end) return { shift_id: null, custom_start_time: start, custom_end_time: end };
+    return null;
+}
+
+/**
+ * Vote key of a learned working entry: votes for the same active shift merge whatever
+ * times they carried; free-time rows vote by their times. null = no vote.
+ */
+function workVoteKey(entry, slotType, shifts) {
+    const w = catalogWorkRow(entry, shifts);
+    if (!w) return null;
+    return JSON.stringify(w.shift_id !== null
+        ? { shift_id: w.shift_id, custom_start_time: null, custom_end_time: null, slot_type: slotType }
+        : { shift_id: null, custom_start_time: w.custom_start_time, custom_end_time: w.custom_end_time, slot_type: slotType });
+}
 
 /**
  * 1. Learn regular shift patterns for each active employee
@@ -18,6 +73,8 @@ import { supabase } from '../lib/supabaseClient.js';
 export async function learnEmployeePatterns(options = { weeksBack: 8, client: supabase }) {
     const db = options.client || supabase;
     const weeksBack = options.weeksBack || 8;
+    // Votes are keyed on the CURRENT catalog (see catalogWorkRow)
+    const shifts = Array.isArray(options.shifts) ? options.shifts : await fetchShiftCatalog(db);
 
     // 1. Fetch active employees
     const { data: employees, error: empErr } = await db
@@ -30,7 +87,7 @@ export async function learnEmployeePatterns(options = { weeksBack: 8, client: su
         throw new Error('Failed to fetch active employees: ' + (empErr?.message || 'Empty'));
     }
 
-    // 2. Fetch published transactions for the learning window
+    // 2. Fetch roster transactions (all statuses) for the learning window
     const today = new Date();
     const windowStart = format(subWeeks(today, weeksBack), 'yyyy-MM-dd');
 
@@ -72,12 +129,8 @@ export async function learnEmployeePatterns(options = { weeksBack: 8, client: su
             if (tmpl) {
                 const key = tmpl.is_off
                     ? 'OFF'
-                    : JSON.stringify({
-                        shift_id: tmpl.shift_id || null,
-                        custom_start_time: null,
-                        custom_end_time: null,
-                        slot_type: 'MAIN'
-                    });
+                    : workVoteKey({ shift_id: tmpl.shift_id }, 'MAIN', shifts);
+                if (!key) continue; // hidden / unknown template shift: no vote
                 patterns[empId].days[dow][key] = (patterns[empId].days[dow][key] || 0) + 15;
             }
         }
@@ -86,7 +139,7 @@ export async function learnEmployeePatterns(options = { weeksBack: 8, client: su
     (txs || []).forEach(tx => {
         if (!patterns[tx.employee_id]) return;
         const txDate = parseISO(tx.date);
-        const dow = txDate.getDay();
+        const dow = templateDow(tx.date); // 0 = Sunday, server-TZ independent
 
         // Recency weighting with calendar week awareness:
         // When operating hours or shift policies change (e.g. from 9 Nov 2026), the latest week holds highest authority
@@ -100,12 +153,8 @@ export async function learnEmployeePatterns(options = { weeksBack: 8, client: su
 
         const key = tx.is_off
             ? 'OFF'
-            : JSON.stringify({
-                shift_id: tx.shift_id || null,
-                custom_start_time: tx.custom_start_time ? tx.custom_start_time.slice(0, 5) : null,
-                custom_end_time: tx.custom_end_time ? tx.custom_end_time.slice(0, 5) : null,
-                slot_type: tx.slot_type || 'MAIN'
-            });
+            : workVoteKey(tx, tx.slot_type || 'MAIN', shifts);
+        if (!key) return; // cannot be generated from the current catalog: no vote
 
         patterns[tx.employee_id].days[dow][key] = (patterns[tx.employee_id].days[dow][key] || 0) + weight;
     });
@@ -202,23 +251,36 @@ export async function learnEmployeePatterns(options = { weeksBack: 8, client: su
  * 2. Save learned habits to employee_schedules table
  * Syncs the learned routine so the DB template is always accurate.
  */
-export async function syncLearnedToTemplates(learnedHabits, client = supabase) {
+export async function syncLearnedToTemplates(learnedHabits, client = supabase, shifts = null) {
     const db = client || supabase;
     const habitsMap = learnedHabits?.learnedHabits || learnedHabits || {};
+    const catalog = Array.isArray(shifts) ? shifts : await fetchShiftCatalog(db);
     const upserts = [];
 
     Object.values(habitsMap).forEach(item => {
         if (!item || !item.routine) return;
         const empId = item.employee_id;
-        for (let d = 0; d < 7; d++) {
+        for (let d = 0; d < 7; d++) { // d: 0 = Sunday … 6 = Saturday
             const shiftInfo = item.routine[d];
             if (!shiftInfo) continue;
-            upserts.push({
-                employee_id: empId,
-                day_of_week: d,
-                is_off: shiftInfo.is_off,
-                shift_id: shiftInfo.is_off ? null : (shiftInfo.shift_id || null)
-            });
+
+            if (shiftInfo.is_off) {
+                upserts.push({ employee_id: empId, day_of_week: d, is_off: true, shift_id: null });
+                continue;
+            }
+
+            // A working template day needs a catalog shift. Learned custom-time days
+            // are linked only when exactly one active shift has those times;
+            // otherwise the day is left untouched (never write is_off:false + shift_id:null).
+            let shiftId = shiftInfo.shift_id || null;
+            if (shiftId && !catalog.some(s => String(s.id) === String(shiftId))) shiftId = null;
+            if (!shiftId) {
+                const match = findShiftByTime(catalog, shiftInfo.custom_start_time, shiftInfo.custom_end_time);
+                shiftId = match ? match.id : null;
+            }
+            if (!shiftId) continue;
+
+            upserts.push({ employee_id: empId, day_of_week: d, is_off: false, shift_id: shiftId });
         }
     });
 
@@ -262,11 +324,12 @@ export async function autoGenerateWeeklyRoster({
         weekDates.push(addDays(targetStart, i));
     }
 
-    // 2. Run Learning Engine to get employees and habits
-    const { employees, learnedHabits } = await learnEmployeePatterns({ client: db, weeksBack: 8 });
+    // 2. Load the shift catalog once, then run the Learning Engine against it
+    const shifts = await fetchShiftCatalog(db);
+    const { employees, learnedHabits } = await learnEmployeePatterns({ client: db, weeksBack: 8, shifts });
 
     if (syncTemplate) {
-        await syncLearnedToTemplates(learnedHabits, db);
+        await syncLearnedToTemplates(learnedHabits, db, shifts);
     }
 
     // 3. Fetch approved leaves for the target week
@@ -289,14 +352,14 @@ export async function autoGenerateWeeklyRoster({
         leaveMap.set(key, l);
     });
 
-    // 4. Build draft transactions for all 7 days
+    // 4. Build roster rows for all 7 days
     const generatedTransactions = [];
     const leavesApplied = [];
     const replacementsAssigned = [];
 
     weekDates.forEach(date => {
         const dateStr = format(date, 'yyyy-MM-dd');
-        const dow = date.getDay(); // 0 = Sun, 1 = Mon ...
+        const dow = templateDow(dateStr); // 0 = Sun, 1 = Mon ... (server-TZ independent)
 
         // First pass: regular routine and direct leaves
         employees.forEach(emp => {
@@ -333,14 +396,16 @@ export async function autoGenerateWeeklyRoster({
                     });
                 }
             } else {
-                // Regular habit schedule
+                // Regular habit schedule, on the CURRENT catalog (a row that cannot be
+                // resolved keeps null times and is skipped by normalizeRosterRow below)
+                const work = habit.is_off ? null : catalogWorkRow(habit, shifts);
                 generatedTransactions.push({
                     employee_id: emp.id,
                     date: dateStr,
                     slot_type: habit.slot_type || 'MAIN',
-                    shift_id: habit.is_off ? null : (habit.shift_id || null),
-                    custom_start_time: habit.is_off ? null : (habit.custom_start_time || null),
-                    custom_end_time: habit.is_off ? null : (habit.custom_end_time || null),
+                    shift_id: work ? work.shift_id : null,
+                    custom_start_time: work ? work.custom_start_time : null,
+                    custom_end_time: work ? work.custom_end_time : null,
                     is_off: !!habit.is_off,
                     status: 'PUBLISHED'
                 });
@@ -356,10 +421,11 @@ export async function autoGenerateWeeklyRoster({
             // Find replacement employee's transaction for today and assign shift
             const repTx = generatedTransactions.find(t => t.employee_id === repEmpId && t.date === dateStr);
             if (repTx) {
+                const work = catalogWorkRow(repInfo.originalShift, shifts);
                 repTx.is_off = false;
-                repTx.shift_id = repInfo.originalShift.shift_id || null;
-                repTx.custom_start_time = repInfo.originalShift.custom_start_time || null;
-                repTx.custom_end_time = repInfo.originalShift.custom_end_time || null;
+                repTx.shift_id = work ? work.shift_id : null;
+                repTx.custom_start_time = work ? work.custom_start_time : null;
+                repTx.custom_end_time = work ? work.custom_end_time : null;
                 repTx.note = `SUB_FOR:${repInfo.replacedFor}`;
 
                 replacementsAssigned.push({
@@ -389,7 +455,7 @@ export async function autoGenerateWeeklyRoster({
             if (pos.includes('bar') || pos.includes('floor') || pos.includes('owner') || pos.includes('part-time')) floorCount++;
         });
 
-        const dayName = daysTitle[date.getDay()];
+        const dayName = daysTitle[templateDow(dateStr)];
         const warnings = [];
         if (kitchenCount === 0) warnings.push('ไม่มีพนักงานครัว');
         if (floorCount === 0) warnings.push('ไม่มีพนักงานหน้าร้าน/บาร์');
@@ -404,40 +470,85 @@ export async function autoGenerateWeeklyRoster({
         });
     });
 
-    // 6. Database Persistence (Insert as DRAFT)
-    if (overwrite) {
-        // Delete existing DRAFT transactions in this range
-        await db
+    // 6. Database Persistence (rows are live — no draft stage, owner 2026-11-25)
+    // Normalize every row against the shift catalog (fills times for template-sourced
+    // rows that only carry shift_id). Invalid rows are skipped, not fatal.
+    let skipped = 0;
+    const normalizedByCell = new Map(); // `${employee_id}_${date}` -> Map(slot_type -> row)
+    generatedTransactions.forEach(t => {
+        let row;
+        try {
+            row = normalizeRosterRow(t, shifts);
+        } catch (err) {
+            if (err instanceof RosterValidationError) {
+                skipped++;
+                return;
+            }
+            throw err;
+        }
+        const key = `${row.employee_id}_${row.date}`;
+        if (!normalizedByCell.has(key)) normalizedByCell.set(key, new Map());
+        normalizedByCell.get(key).set(row.slot_type, row);
+    });
+
+    // Existing rows of the target range, by cell
+    const { data: existingRows, error: exErr } = await db
+        .from('roster_transactions')
+        .select('id, employee_id, date, slot_type')
+        .gte('date', startStr)
+        .lte('date', endStr);
+    if (exErr) {
+        throw new Error('Database error reading existing roster: ' + exErr.message);
+    }
+    const existingCells = new Set((existingRows || []).map(r => `${r.employee_id}_${String(r.date).slice(0, 10)}`));
+
+    // overwrite === false → fill empty cells only.
+    // overwrite === true never replaces cells of dates BEFORE today (Bangkok): those
+    // days were worked (their SPLIT/OT rows drive pay), so they are only filled when empty.
+    const todayBkk = bkkDateStr();
+    const cellsToWrite = Array.from(normalizedByCell.entries())
+        .filter(([key, slotMap]) => {
+            if (!existingCells.has(key)) return true;
+            const cellDate = Array.from(slotMap.values())[0]?.date || '';
+            return overwrite && cellDate >= todayBkk;
+        });
+    const cleanRows = cellsToWrite.flatMap(([, slotMap]) => Array.from(slotMap.values()));
+
+    if (cleanRows.length > 0) {
+        const { error: insErr } = await db
             .from('roster_transactions')
-            .delete()
-            .gte('date', startStr)
-            .lte('date', endStr)
-            .eq('status', 'DRAFT');
+            .upsert(cleanRows, {
+                onConflict: 'employee_id,date,slot_type',
+                ignoreDuplicates: false
+            });
+
+        if (insErr) {
+            console.error('Failed to save auto-generated roster:', insErr);
+            throw new Error('Database error saving generated roster: ' + insErr.message);
+        }
     }
 
-    // Insert new generated draft transactions
-    const cleanRows = generatedTransactions.map(t => ({
-        employee_id: t.employee_id,
-        date: t.date,
-        slot_type: t.slot_type || 'MAIN',
-        shift_id: t.shift_id,
-        custom_start_time: t.custom_start_time,
-        custom_end_time: t.custom_end_time,
-        is_off: t.is_off,
-        status: 'PUBLISHED', // no draft stage (owner, 2026-11-25): roster changes are live
-        updated_at: new Date().toISOString()
-    }));
+    // overwrite === true → replace the generated cells: after the upsert, remove
+    // slots of those cells that are not in the generated set (same safe order as SAVE_CELL).
+    if (overwrite && cellsToWrite.length > 0) {
+        const written = new Map(cellsToWrite);
+        const staleIds = (existingRows || [])
+            .filter(r => {
+                const slotMap = written.get(`${r.employee_id}_${String(r.date).slice(0, 10)}`);
+                return slotMap && !slotMap.has(r.slot_type);
+            })
+            .map(r => r.id);
 
-    const { error: insErr } = await db
-        .from('roster_transactions')
-        .upsert(cleanRows, {
-            onConflict: 'employee_id, date, slot_type',
-            ignoreDuplicates: false
-        });
-
-    if (insErr) {
-        console.error('Failed to insert auto-generated roster drafts:', insErr);
-        throw new Error('Database error saving generated roster: ' + insErr.message);
+        if (staleIds.length > 0) {
+            const { error: delErr } = await db
+                .from('roster_transactions')
+                .delete()
+                .in('id', staleIds);
+            if (delErr) {
+                console.error('Failed to remove replaced roster slots:', delErr);
+                throw new Error('Database error replacing roster slots: ' + delErr.message);
+            }
+        }
     }
 
     return {
@@ -445,6 +556,7 @@ export async function autoGenerateWeeklyRoster({
         startDate: startStr,
         endDate: endStr,
         totalSlots: cleanRows.length,
+        skipped,
         workingSlots: cleanRows.filter(t => !t.is_off).length,
         offSlots: cleanRows.filter(t => t.is_off).length,
         leavesApplied,

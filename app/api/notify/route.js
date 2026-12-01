@@ -3,6 +3,8 @@ import { requireAdmin } from '../../../lib/supabaseServer';
 import { supabase } from '../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
+import { LATE_GRACE_MINUTES, minutesAfter } from '@/utils/attendance';
+import { bkkDateStr, bkkHHMM, effectiveDaySlots, primarySlot, templateDow, templateRowFor } from '@/utils/shiftCatalog';
 
 // ✅ Group IDs (กลุ่มหลัก และ กลุ่มแผนกอื่น)
 const GROUP_IDS = [
@@ -20,34 +22,49 @@ export async function POST(request) {
   const auth = await requireAdmin(request);
   if (auth.response) return auth.response;
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    // Today in Asia/Bangkok; window = Bangkok midnight → next midnight.
+    const now = new Date();
+    const todayStr = bkkDateStr(now);
+    const dayStart = new Date(`${todayStr}T00:00:00+07:00`);
+    const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
 
-    const { data: logs, error } = await supabase
-      .from('attendance_logs')
-      .select('*, employees(name, shifts(name, start_time))')
-      .gte('timestamp', today.toISOString())
-      .lt('timestamp', tomorrow.toISOString());
+    const [{ data: logs, error }, { data: txs }, { data: templates }, { data: catalog }] = await Promise.all([
+      supabase
+        .from('attendance_logs')
+        .select('employee_id, action_type, timestamp, employees(name)')
+        .eq('action_type', 'check_in')
+        .gte('timestamp', dayStart.toISOString())
+        .lt('timestamp', dayEnd.toISOString())
+        .order('timestamp', { ascending: true }),
+      supabase.from('roster_transactions').select('*').eq('date', todayStr),
+      supabase.from('employee_schedules').select('employee_id, day_of_week, shift_id, is_off').eq('day_of_week', templateDow(todayStr)),
+      supabase.from('shifts').select('*')
+    ]);
 
     if (error) throw error;
 
-    const total = logs.length;
+    // First check-in of the day per person (logs are ascending).
+    const firstIn = new Map();
+    (logs || []).forEach(log => {
+      if (!firstIn.has(String(log.employee_id))) firstIn.set(String(log.employee_id), log);
+    });
+
+    const total = firstIn.size;
     let lateCount = 0;
     let names = [];
 
-    logs.forEach(log => {
-      const logDate = new Date(log.timestamp);
-      const shiftStart = log.employees?.shifts?.start_time || "08:00";
-      const shiftName = log.employees?.shifts?.name || "";
+    firstIn.forEach((log, empKey) => {
+      const slots = effectiveDaySlots({
+        txs: (txs || []).filter(t => String(t.employee_id) === empKey),
+        template: templateRowFor(templates || [], empKey, todayStr),
+        shifts: catalog || []
+      });
+      const primary = primarySlot(slots);
+      const working = primary && !primary.isOff && primary.hasTime ? primary : null;
+      const shiftName = working ? working.label : (primary ? primary.label : '');
+      const timeString = bkkHHMM(log.timestamp);
 
-      const [sHour, sMin] = shiftStart.split(':').map(Number);
-      const shiftLimitMinutes = sHour * 60 + sMin;
-      const actualMinutes = logDate.getHours() * 60 + logDate.getMinutes();
-      const timeString = `${String(logDate.getHours()).padStart(2, '0')}:${String(logDate.getMinutes()).padStart(2, '0')}`;
-
-      if (actualMinutes > shiftLimitMinutes) {
+      if (working && minutesAfter(timeString, working.start) > LATE_GRACE_MINUTES) {
         lateCount++;
         names.push({ text: `${log.employees?.name || '-'} (สาย ${timeString})`, sub: `กะ ${shiftName || '-'}`, late: true });
       } else {
@@ -55,16 +72,18 @@ export async function POST(request) {
       }
     });
 
+    const dateLabel = now.toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' });
+
     const message = {
       type: 'flex',
-      altText: `สรุปการลงเวลาประจำวันที่ ${new Date().toLocaleDateString('th-TH')}`,
+      altText: `สรุปการลงเวลาประจำวันที่ ${dateLabel}`,
       contents: {
         type: 'bubble',
         header: {
           type: 'box', layout: 'vertical', backgroundColor: BRAND.plum, paddingAll: '20px',
           contents: [
             { type: 'text', text: 'สรุปการลงเวลาประจำวัน', weight: 'bold', size: 'lg', color: BRAND.cream, wrap: true },
-            { type: 'text', text: `วันที่ ${new Date().toLocaleDateString('th-TH')}`, size: 'xs', color: BRAND.onPlum2, margin: 'xs' }
+            { type: 'text', text: `วันที่ ${dateLabel}`, size: 'xs', color: BRAND.onPlum2, margin: 'xs' }
           ]
         },
         body: {
