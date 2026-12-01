@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { requireAdmin } from '../../../../lib/supabaseServer';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
+import { normalizeRosterRow, resolveSlot, RosterValidationError } from '@/utils/shiftCatalog';
 
 // Shared Group ID (Consider moving to env or DB config in future)
 // ✅ Group IDs (กลุ่มหลัก และ กลุ่มแผนกอื่น)
@@ -64,27 +65,65 @@ export async function POST(req) {
 
             if (!fetchError && reqData) {
                 // B.1 Sync with Roster Transactions (Source of Truth for new Roster)
-                // 1. Mark Giver (Requester) as OFF
-                await supabase.from('roster_transactions').upsert({
-                    employee_id: reqData.requester_id,
-                    date: reqData.target_date,
-                    is_off: true,
-                    slot_type: 'MAIN',
-                    status: 'PUBLISHED'
-                }, { onConflict: 'employee_id, date, slot_type' });
+                const [{ data: catalog }, { data: giverTxs }] = await Promise.all([
+                    supabase.from('shifts').select('*'),
+                    supabase
+                        .from('roster_transactions')
+                        .select('*')
+                        .eq('employee_id', reqData.requester_id)
+                        .eq('date', reqData.target_date)
+                ]);
+                const shifts = catalog || [];
 
-                // 2. Mark Receiver (Peer) as Working Giver's Shift
-                if (reqData.target_peer_id) {
-                    await supabase.from('roster_transactions').upsert({
-                        employee_id: reqData.target_peer_id,
+                // The giver's actual rostered slot is what moves: the working row with the
+                // request's shift, else their MAIN working row, else their first working row.
+                const giverWorking = (giverTxs || []).filter(tx => !tx.is_off);
+                const giverTx = giverWorking.find(tx => String(tx.shift_id) === String(reqData.old_shift_id))
+                    || giverWorking.find(tx => tx.slot_type === 'MAIN')
+                    || giverWorking[0]
+                    || null;
+                // No roster row that day: fall back to the requested catalog shift.
+                const moved = resolveSlot(giverTx || { shift_id: reqData.old_shift_id, slot_type: 'MAIN' }, shifts);
+                const movedSlotType = moved.slotType;
+
+                // 1. Giver no longer works that slot (MAIN → OFF row; an extra slot is removed)
+                if (movedSlotType === 'MAIN') {
+                    const offRow = normalizeRosterRow({
+                        employee_id: reqData.requester_id,
                         date: reqData.target_date,
-                        shift_id: reqData.old_shift_id,
-                        custom_start_time: reqData.shift?.start_time || null,
-                        custom_end_time: reqData.shift?.end_time || null,
-                        is_off: false,
                         slot_type: 'MAIN',
-                        status: 'PUBLISHED'
-                    }, { onConflict: 'employee_id, date, slot_type' });
+                        is_off: true
+                    }, shifts);
+                    const { error: offErr } = await supabase.from('roster_transactions').upsert(offRow, { onConflict: 'employee_id, date, slot_type' });
+                    if (offErr) console.error('Swap giver OFF write failed:', offErr);
+                } else {
+                    const { error: delErr } = await supabase
+                        .from('roster_transactions')
+                        .delete()
+                        .eq('employee_id', reqData.requester_id)
+                        .eq('date', reqData.target_date)
+                        .eq('slot_type', movedSlotType);
+                    if (delErr) console.error('Swap giver slot removal failed:', delErr);
+                }
+
+                // 2. Receiver (Peer) works the giver's slot: same shift_id and the same times
+                if (reqData.target_peer_id && moved.hasTime) {
+                    try {
+                        const peerRow = normalizeRosterRow({
+                            employee_id: reqData.target_peer_id,
+                            date: reqData.target_date,
+                            slot_type: movedSlotType,
+                            shift_id: moved.shiftId,
+                            custom_start_time: moved.start,
+                            custom_end_time: moved.end,
+                            is_off: false
+                        }, shifts);
+                        const { error: peerErr } = await supabase.from('roster_transactions').upsert(peerRow, { onConflict: 'employee_id, date, slot_type' });
+                        if (peerErr) console.error('Swap receiver write failed:', peerErr);
+                    } catch (err) {
+                        if (!(err instanceof RosterValidationError)) throw err;
+                        console.error('Swap receiver row invalid:', err.message);
+                    }
                 }
 
                 // C. Send LINE Notification
@@ -107,7 +146,7 @@ export async function POST(req) {
                             spacing: 'sm',
                             contents: [
                                 { type: 'text', text: `วันที่ ${reqData.target_date || 'ไม่ระบุ'}`, size: 'sm', weight: 'bold', color: BRAND.charcoal },
-                                { type: 'text', text: `กะ ${reqData.shift?.name || 'ไม่ระบุ'} (${reqData.shift?.start_time?.slice(0, 5) || '-'}-${reqData.shift?.end_time?.slice(0, 5) || '-'})`, size: 'xs', color: BRAND.neutral, wrap: true },
+                                { type: 'text', text: `กะ ${moved.hasTime || moved.shift ? moved.name : 'ไม่ระบุ'} (${moved.start || '-'}-${moved.end || '-'})`, size: 'xs', color: BRAND.neutral, wrap: true },
                                 { type: 'separator', margin: 'sm', color: BRAND.rule },
                                 {
                                     type: 'box', layout: 'horizontal', margin: 'sm',

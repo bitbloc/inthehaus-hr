@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import { supabase } from '../../../lib/supabaseClient';
 import { Client } from '@/utils/lineClient';
 import { BRAND } from '@/utils/brand';
-import { format } from 'date-fns';
+import { LATE_GRACE_MINUTES } from '@/utils/attendance';
+import { bkkDateStr, bkkHHMM, effectiveDaySlots, primarySlot, templateDow, templateRowFor, toMinutes } from '@/utils/shiftCatalog';
 
 // ✅ Group IDs (กลุ่มหลัก และ กลุ่มแผนกอื่น)
 const GROUP_IDS = [
@@ -17,75 +18,71 @@ const client = new Client({
 
 export async function POST(request) {
   try {
-    // 1. คำนวณวันและเวลาปัจจุบัน (UTC+7 Thailand)
+    // 1. วันและเวลาปัจจุบัน (Asia/Bangkok ไม่ขึ้นกับ timezone ของเซิร์ฟเวอร์)
     const now = new Date();
-    const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const thaiTime = new Date(utc + (3600000 * 7));
-    const todayStr = format(thaiTime, 'yyyy-MM-dd');
-    const dayOfWeek = thaiTime.getDay(); // 0=อาทิตย์, 1=จันทร์ ...
+    const todayStr = bkkDateStr(now);
+    const nowMinutes = toMinutes(bkkHHMM(now));
 
-    // ขอบเขตเวลาของวันนี้ตาม UTC สำหรับดึง attendance_logs
-    const todayStart = new Date(thaiTime); todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date(thaiTime); todayEnd.setHours(23, 59, 59, 999);
-    // แปลงกลับเป็น ISO UTC
-    const todayStartUTC = new Date(todayStart.getTime() - (3600000 * 7));
-    const todayEndUTC = new Date(todayEnd.getTime() - (3600000 * 7));
+    // ขอบเขตเวลาของวันนี้ (เที่ยงคืนเวลาไทย → ตอนนี้) สำหรับดึง attendance_logs
+    const todayStartUTC = new Date(`${todayStr}T00:00:00+07:00`);
+    const todayEndUTC = new Date(todayStartUTC.getTime() + 24 * 60 * 60 * 1000);
 
     // 2. ดึง Approved Leaves ของวันนี้ (คนลาที่อนุมัติแล้ว จะไม่ถูกนับว่าขาดงาน)
-    const { data: approvedLeaves } = await supabase
+    const { data: approvedLeaves, error: leaveErr } = await supabase
       .from('leave_requests')
       .select('employee_id, leave_type')
       .eq('leave_date', todayStr)
       .eq('status', 'approved');
 
+    // ถ้าดึงข้อมูลการลาไม่ได้ ห้ามแจ้ง "ขาดงาน" (อาจแจ้งคนที่ลาถูกต้องผิด) — หยุดที่นี่
+    if (leaveErr) {
+      console.error('Absence Check: cannot load approved leaves:', leaveErr);
+      return NextResponse.json({ error: 'cannot load approved leaves' }, { status: 500 });
+    }
+
     const approvedLeaveEmpIds = new Set((approvedLeaves || []).map(l => Number(l.employee_id)));
 
-    // 3. ดึง "ตารางงาน (Roster Transactions)" ของวันนี้ (Single Source of Truth)
-    let { data: transactions } = await supabase
-      .from('roster_transactions')
-      .select('employee_id, custom_start_time, custom_end_time, is_off, employees!inner(id, name, nickname, position), shifts(id, name, start_time, end_time)')
-      .eq('date', todayStr)
-      .eq('status', 'PUBLISHED')
-      .eq('is_off', false);
+    // 3. ตารางงานของวันนี้ต่อคน: roster (ทุกสถานะ) → ถ้าคนนั้นไม่มี roster ใช้ตารางประจำสัปดาห์ (อาทิตย์ = 0)
+    const [{ data: employees }, { data: transactions }, { data: templates }, { data: catalog }] = await Promise.all([
+      supabase.from('employees').select('id, name, nickname, position, is_active'),
+      supabase.from('roster_transactions').select('*').eq('date', todayStr),
+      supabase.from('employee_schedules').select('employee_id, day_of_week, shift_id, is_off').eq('day_of_week', templateDow(todayStr)),
+      supabase.from('shifts').select('*')
+    ]);
 
-    let scheduledList = [];
+    const txsByEmp = new Map();
+    (transactions || []).forEach(tx => {
+      const key = String(tx.employee_id);
+      if (!txsByEmp.has(key)) txsByEmp.set(key, []);
+      txsByEmp.get(key).push(tx);
+    });
 
-    if (transactions && transactions.length > 0) {
-      scheduledList = transactions
-        .filter(t => {
-          const pos = (t.employees?.position || '').toLowerCase();
-          return !pos.includes('owner') && !pos.includes('ceo') && !pos.includes('develop');
-        })
-        .map(t => ({
-          employee_id: t.employee_id,
-          name: t.employees?.name || 'พนักงาน',
-          nickname: t.employees?.nickname || '',
-          shift_name: t.shifts?.name || 'กะงาน',
-          start_time: t.custom_start_time || t.shifts?.start_time || ''
-        }));
-    } else {
-      // Fallback: หากยังไม่มี Published Transaction ให้ดึงจาก Template
-      const { data: schedules } = await supabase
-        .from('employee_schedules')
-        .select('employee_id, shifts(name, start_time), employees!inner(id, name, nickname, position)')
-        .eq('day_of_week', dayOfWeek)
-        .eq('is_off', false);
+    // หนึ่งคนหนึ่งรายการ; นับว่า "ควรมาแล้ว" เมื่อเลยเวลาเริ่มกะแรก + เวลาผ่อนผัน
+    const scheduledList = [];
+    (employees || []).forEach(emp => {
+      if (emp.is_active === false) return;
+      const pos = (emp.position || '').toLowerCase();
+      if (pos.includes('owner') || pos.includes('ceo') || pos.includes('develop')) return;
+      // ลาที่อนุมัติแล้ววันนี้ → ไม่ใช่ขาดงาน (แม้วันนั้นจะมาจากตารางประจำสัปดาห์หรือ roster)
+      if (approvedLeaveEmpIds.has(Number(emp.id))) return;
 
-      if (schedules) {
-        scheduledList = schedules
-          .filter(s => {
-            const pos = (s.employees?.position || '').toLowerCase();
-            return !pos.includes('owner') && !pos.includes('ceo') && !pos.includes('develop');
-          })
-          .map(s => ({
-            employee_id: s.employee_id,
-            name: s.employees?.name || 'พนักงาน',
-            nickname: s.employees?.nickname || '',
-            shift_name: s.shifts?.name || 'กะงาน',
-            start_time: s.shifts?.start_time || ''
-          }));
-      }
-    }
+      const slots = effectiveDaySlots({
+        txs: txsByEmp.get(String(emp.id)) || [],
+        template: templateRowFor(templates || [], emp.id, todayStr),
+        shifts: catalog || []
+      });
+      const primary = primarySlot(slots);
+      if (!primary || primary.isOff || !primary.hasTime) return;
+      if (nowMinutes < toMinutes(primary.start) + LATE_GRACE_MINUTES) return;
+
+      scheduledList.push({
+        employee_id: emp.id,
+        name: emp.name || 'พนักงาน',
+        nickname: emp.nickname || '',
+        shift_name: primary.label,
+        start_time: primary.start
+      });
+    });
 
     // กรองคนที่มีเวร แต่ต้องไม่รวมคนที่ได้รับอนุมัติลาหยุด
     const activeScheduled = scheduledList.filter(s => !approvedLeaveEmpIds.has(Number(s.employee_id)));
@@ -112,7 +109,7 @@ export async function POST(request) {
     }
 
     // 6. จัดรูปแบบ Flex Message แจ้งเตือน
-    const dateString = thaiTime.toLocaleDateString('th-TH', { weekday: 'long', day: 'numeric', month: 'short' });
+    const dateString = now.toLocaleDateString('th-TH', { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'Asia/Bangkok' });
 
     const namesText = absentList.map(a =>
       `• ${a.name} ${a.nickname ? `(${a.nickname})` : ''} \n  (รอเข้า: ${a.shift_name} ${a.start_time ? a.start_time.slice(0, 5) : ''})`

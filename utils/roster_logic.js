@@ -1,12 +1,9 @@
 /**
- * Re-export from unified utils/roster.js (Single Source of Truth)
+ * Re-export from unified utils/roster.js.
+ * Shift catalog helpers (resolveSlot, normalizeRosterRow, …) live in utils/shiftCatalog.js.
  */
 export {
     getEffectiveDailyRoster,
-    resolveShiftPresetName,
-    getShiftColorHex,
     createTimeRange,
-    SYSTEM_STANDARD_PRESETS,
     PRESET_COLORS
 } from './roster.js';
-

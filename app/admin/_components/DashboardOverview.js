@@ -1,13 +1,14 @@
 "use client";
 import { initialOf } from "../../../utils/initial";
 import React, { useState, useMemo, useEffect } from "react";
-import { format, parseISO, differenceInMinutes, subDays, startOfWeek, addDays, isToday, isFuture, isPast } from "date-fns";
+import { format, parseISO, differenceInMinutes, startOfWeek, addDays, isToday, isFuture, isPast } from "date-fns";
 import { th } from "date-fns/locale";
 import { motion, AnimatePresence } from "framer-motion";
 import { Card } from "./ui/Card";
 import { Badge } from "./ui/Badge";
 import { Icons } from "./ui/HausIcon";
 import { getEffectiveDailyRoster } from "../../../utils/roster_logic";
+import { createShiftLookup, describeLogStatus } from "../../../utils/shiftStatus";
 import { formatDate, formatCurrency, formatTime } from "../../../utils/format";
 
 // Purposeful Animated Counter (tasteskill Layer 1 entrance: cubic-bezier(0.22, 1, 0.36, 1), tabular-nums)
@@ -114,27 +115,41 @@ export default function DashboardOverview({
     const todayObj = new Date();
     const todayStr = format(todayObj, "yyyy-MM-dd");
 
+    // selectedMonth rows + the current week's rows (loaded separately by the admin page),
+    // so "today" and "this week" are complete even when the week crosses a month boundary.
+    const allTransactions = useMemo(
+        () => mergeById(data.transactions, data.weekTransactions),
+        [data.transactions, data.weekTransactions]
+    );
+    const allLogs = useMemo(
+        () => mergeById(data.logs, data.weekLogs),
+        [data.logs, data.weekLogs]
+    );
+    const shiftLookup = useMemo(() => createShiftLookup({
+        txs: allTransactions,
+        templates: data.schedules || {},
+        shifts: data.shifts || []
+    }), [allTransactions, data.schedules, data.shifts]);
+
     // --- 1. Calculate Today's Logs ---
     const todayLogs = useMemo(() => {
-        return (data.logs || []).filter(log => {
+        return allLogs.filter(log => {
             if (!log.timestamp) return false;
             return format(new Date(log.timestamp), "yyyy-MM-dd") === todayStr;
         });
-    }, [data.logs, todayStr]);
+    }, [allLogs, todayStr]);
 
     // --- 2. Calculate Effective Daily Roster for Today ---
     const todayEffectiveRoster = useMemo(() => {
         const activeEmployees = (data.employees || []).filter(e => e.is_active !== false);
-        const roster = getEffectiveDailyRoster(
+        return getEffectiveDailyRoster(
             activeEmployees,
             data.schedules || {},
-            data.transactions || [],
+            allTransactions,
             data.shifts || [],
-            todayObj,
-            { includeDrafts: true }
+            todayStr
         );
-        return roster;
-    }, [data.employees, data.schedules, data.transactions, data.shifts, todayObj]);
+    }, [data.employees, data.schedules, allTransactions, data.shifts, todayStr]);
 
     // Helper: Determine shift status for a log
     const getShiftStatusForLog = (log) => {
@@ -150,78 +165,8 @@ export default function DashboardOverview({
                 : { label: 'ออกงาน', color: 'slate' };
         }
 
-        const date = new Date(log.timestamp);
-        const logDateLocalStr = format(date, 'yyyy-MM-dd');
-        const hour = date.getHours();
-
-        // Detect Overnight Check-out (punched between 00:00 and 06:00 AM)
-        if (log.action_type === 'check_out' && hour >= 0 && hour < 6) {
-            const yesterdayDate = subDays(date, 1);
-            const yesterdayStr = format(yesterdayDate, 'yyyy-MM-dd');
-            const priorCheckin = (data.logs || []).find(l =>
-                String(l.employee_id) === String(log.employee_id) &&
-                l.action_type === 'check_in' &&
-                new Date(l.timestamp) < date &&
-                (date - new Date(l.timestamp)) <= (18 * 60 * 60 * 1000)
-            );
-            const targetDateStr = priorCheckin ? format(new Date(priorCheckin.timestamp), 'yyyy-MM-dd') : yesterdayStr;
-            const targetDateObj = parseISO(targetDateStr);
-
-            return {
-                label: `กะข้ามคืน (${formatDate(targetDateObj)})`,
-                color: 'purple',
-                isOvernight: true,
-                shiftDate: targetDateStr
-            };
-        }
-
-        // Check roster transactions
-        const tx = (data.transactions || []).find(t =>
-            String(t.employee_id) === String(log.employee_id) &&
-            t.date === logDateLocalStr
-        );
-
-        if (tx) {
-            if (tx.is_off) {
-                return log.action_type === 'check_in'
-                    ? { label: 'ทำงานวันหยุด', color: 'purple' }
-                    : { label: 'ออกงาน', color: 'slate' };
-            }
-            const shift = (data.shifts || []).find(s => s.id === tx.shift_id);
-            const startTimeStr = tx.custom_start_time || shift?.start_time;
-            if (!startTimeStr) return { label: '-', color: 'slate' };
-
-            const [sh, sm] = startTimeStr.split(':');
-            const shiftStart = new Date(date);
-            shiftStart.setHours(sh, sm, 0, 0);
-
-            if (log.action_type === 'check_in') {
-                const diff = differenceInMinutes(date, shiftStart);
-                return diff > 15 ? { label: `สาย +${diff}น.`, color: 'amber', isLate: true, lateMinutes: diff } : { label: 'ตรงเวลา', color: 'emerald' };
-            }
-            return { label: 'ออกงาน', color: 'slate' };
-        }
-
-        // Fallback to weekly schedule
-        const schedule = data.schedules?.[log.employee_id]?.[date.getDay()];
-        if (!schedule) return { label: '-', color: 'slate' };
-        if (schedule.is_off) {
-            return log.action_type === 'check_in'
-                ? { label: 'ทำงานวันหยุด', color: 'purple' }
-                : { label: 'ออกงาน', color: 'slate' };
-        }
-        if (!schedule.shifts) return { label: '-', color: 'slate' };
-        if (log.action_type === 'absent') return { label: 'ขาดงาน', color: 'rose' };
-
-        const [sh, sm] = schedule.shifts.start_time.split(':');
-        const shiftStart = new Date(date);
-        shiftStart.setHours(sh, sm, 0, 0);
-
-        if (log.action_type === 'check_in') {
-            const diff = differenceInMinutes(date, shiftStart);
-            return diff > 15 ? { label: `สาย +${diff}น.`, color: 'amber', isLate: true, lateMinutes: diff } : { label: 'ตรงเวลา', color: 'emerald' };
-        }
-        return { label: 'ออกงาน', color: 'slate' };
+        // Shared rule (utils/shiftStatus) — the same answer as the admin activity / history views
+        return describeLogStatus(shiftLookup, log, { logs: allLogs });
     };
 
     // --- 3. Live Floor Presence Matrix ---
@@ -230,10 +175,22 @@ export default function DashboardOverview({
         const processedEmpIds = new Set();
         const now = new Date();
 
+        // Group today's items per employee (a split / OT day has several items)
+        const byEmp = new Map();
+        todayEffectiveRoster.forEach(item => {
+            if (!item.employee) return;
+            const key = String(item.employee.id);
+            if (!byEmp.has(key)) byEmp.set(key, []);
+            byEmp.get(key).push(item);
+        });
+
         // 1. Process scheduled employees
-        todayEffectiveRoster.forEach(rosterItem => {
+        byEmp.forEach(items => {
+            const workItems = items.filter(r => !r.is_off);
+            // primary = earliest working slot (items are already sorted by start); else the off/none item
+            const rosterItem = workItems[0] || items[0];
+            const noSchedule = workItems.length === 0 && items.every(r => r.source === 'NONE');
             const emp = rosterItem.employee;
-            if (!emp) return;
             processedEmpIds.add(String(emp.id));
 
             const empPos = (emp.position || '').toLowerCase();
@@ -297,7 +254,7 @@ export default function DashboardOverview({
                     punchTime = latestLog.timestamp;
                 } else {
                     statusCategory = 'OFF';
-                    statusLabel = rosterItem.source === 'TRANSACTION' ? 'วันหยุดตามตาราง' : 'ไม่ได้ลงตาราง';
+                    statusLabel = noSchedule ? 'ยังไม่มีตาราง' : 'วันหยุดตามตาราง';
                     statusBadgeColor = 'slate';
                 }
             } else {
@@ -355,8 +312,12 @@ export default function DashboardOverview({
                 firstCheckIn,
                 punchTime,
                 lateMins,
-                shiftName: rosterItem.is_off ? 'OFF' : (rosterItem.shift_name || 'กะงาน'),
-                shiftTime: rosterItem.start_time && rosterItem.end_time ? `${rosterItem.start_time.slice(0, 5)} - ${rosterItem.end_time.slice(0, 5)}` : (rosterItem.is_off ? 'ไม่ได้ลงตาราง' : '-')
+                shiftName: workItems.length > 0
+                    ? workItems.map(r => r.shift_name || 'กะงาน').join(' + ')
+                    : (noSchedule ? 'ยังไม่มีตาราง' : 'OFF'),
+                shiftTime: workItems.length > 0
+                    ? workItems.map(r => (r.start_time && r.end_time ? `${r.start_time} - ${r.end_time}` : '-')).join(', ')
+                    : (noSchedule ? '-' : 'วันหยุด')
             });
         });
 
@@ -384,7 +345,8 @@ export default function DashboardOverview({
         });
 
         return list;
-    }, [todayEffectiveRoster, todayLogs, data.leaveRequests, data.employees, todayStr]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [todayEffectiveRoster, todayLogs, data.leaveRequests, data.employees, todayStr, shiftLookup]);
 
     // --- 4. Filtered Live Floor List ---
     const filteredFloorList = useMemo(() => {
@@ -451,14 +413,14 @@ export default function DashboardOverview({
             const dayRoster = getEffectiveDailyRoster(
                 activeEmployees,
                 data.schedules || {},
-                data.transactions || [],
+                allTransactions,
                 data.shifts || [],
-                dObj,
-                { includeDrafts: true }
+                dStr
             );
-            const scheduled = dayRoster.filter(r => !r.is_off).length;
+            // people with at least one working slot (a split day is still one person)
+            const scheduled = new Set(dayRoster.filter(r => !r.is_off).map(r => String(r.employee.id))).size;
 
-            const dayCheckIns = (data.logs || []).filter(l => {
+            const dayCheckIns = allLogs.filter(l => {
                 if (!l.timestamp || l.action_type !== "check_in") return false;
                 return format(new Date(l.timestamp), "yyyy-MM-dd") === dStr;
             });
@@ -503,7 +465,8 @@ export default function DashboardOverview({
                 ? Math.min(0.85, Math.max(0.2, Number(avgShifts) / (maxVal || 1)))
                 : Math.min(0.9, Math.max(0.25, avgPunctuality / 100)),
         };
-    }, [data.employees, data.schedules, data.transactions, data.shifts, data.logs, todayStr, chartMetric]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [data.employees, data.schedules, allTransactions, data.shifts, allLogs, todayStr, chartMetric, shiftLookup]);
 
     const activeBarIdx = hoveredDayIdx !== null ? hoveredDayIdx : selectedDayIdx;
     const activeDayData = weeklyTelemetry.days[activeBarIdx] || weeklyTelemetry.days[currentDayMondayIndex];
@@ -547,7 +510,7 @@ export default function DashboardOverview({
         }
 
         return logs;
-    }, [data.logs, activityFilter, activitySearch, todayStr]);
+    }, [data.logs, activityFilter, activitySearch, todayStr, shiftLookup]);
 
     return (
         <div className="space-y-6 pb-12">
@@ -1312,7 +1275,7 @@ export default function DashboardOverview({
                                             key={log.id}
                                             className={`group transition-colors duration-150 duration-100 ${
  status.isOvernight
- ? 'bg-purple-50/40 hover:bg-purple-50/70 border-l-4 border-l-purple-500'
+ ? 'bg-plum/5 hover:bg-plum/10 border-l-4 border-l-plum'
  : 'hover:bg-paper-2'
  }`}
                                         >
@@ -1323,7 +1286,7 @@ export default function DashboardOverview({
                                                     {formatTime(log.timestamp)}
                                                 </div>
                                                 {status.isOvernight && (
-                                                    <div className="text-xs font-num text-purple-700 font-semibold flex items-center gap-1 mt-1">
+                                                    <div className="text-xs font-num text-plum font-semibold flex items-center gap-1 mt-1">
                                                         <span>กะข้ามคืน ({formatDate(parseISO(status.shiftDate))})</span>
                                                     </div>
                                                 )}
@@ -1566,4 +1529,18 @@ export default function DashboardOverview({
 
         </div>
     );
+}
+
+// Union of two row arrays, de-duplicated by id (first occurrence wins)
+function mergeById(a = [], b = []) {
+    const seen = new Set();
+    const out = [];
+    [...(a || []), ...(b || [])].forEach(row => {
+        if (!row) return;
+        const key = row.id ?? JSON.stringify(row);
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(row);
+    });
+    return out;
 }

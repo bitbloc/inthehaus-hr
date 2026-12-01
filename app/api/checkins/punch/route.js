@@ -1,9 +1,16 @@
 import { NextResponse } from 'next/server';
 import { supabase } from '../../../../lib/supabaseClient';
 import { verifyShopToken, verifyNfcStationToken } from '../shop-token/route';
-import { format, addHours } from 'date-fns';
 import { getKpiState } from '../../../../lib/kpi';
-import { LATE_GRACE_MINUTES } from '../../../../utils/attendance';
+import { LATE_GRACE_MINUTES, minutesAfter } from '../../../../utils/attendance';
+import {
+  bkkDateStr,
+  bkkHHMM,
+  effectiveDaySlots,
+  templateDow,
+  templateRowFor
+} from '../../../../utils/shiftCatalog';
+import { slotForCheckIn } from '../../../../utils/shiftStatus';
 
 // Shop Coordinates (In The Haus Nakhon Phanom)
 const SHOP_LAT = 17.39009845004315;
@@ -174,22 +181,9 @@ export async function POST(request) {
       }
     }
 
-    // 4. Calculate Punctuality & Shift Context (ICT / Bangkok Time: UTC+7)
-    // Use bulletproof Bangkok Timezone calculation (immune to server OS timezone)
-    const todayDateStr = serverNow.toLocaleDateString('sv-SE', { timeZone: 'Asia/Bangkok' });
-    const bkkTimeFormatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Bangkok',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false
-    });
-    const timeFormatted = bkkTimeFormatter.format(serverNow);
-    const [punchHours, punchMins] = timeFormatted.split(':').map(Number);
-    const punchMinutes = punchHours * 60 + punchMins;
-
-    const bkkDayFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Bangkok', weekday: 'short' });
-    const weekdayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    const dayOfWeek = weekdayMap[bkkDayFormatter.format(serverNow)] ?? serverNow.getDay();
+    // 4. Calculate Punctuality & Shift Context (Asia/Bangkok, immune to server OS timezone)
+    const todayDateStr = bkkDateStr(serverNow);
+    const timeFormatted = bkkHHMM(serverNow);
 
     const empPos = (employee.position || '').toLowerCase();
     const isOwner = empPos.includes('owner') || empPos.includes('ceo');
@@ -206,69 +200,41 @@ export async function POST(request) {
         statusLabel = 'เข้างานสำเร็จ (👑 ผู้บริหาร)';
         shiftInfo = { name: '👑 ผู้บริหาร', startTime: null, endTime: null, isOff: false, isOwner: true };
       } else {
-        // 1. Check Roster Transactions (highest priority)
-        const { data: tx } = await supabase
-          .from('roster_transactions')
-          .select('*, shifts(*)')
-          .eq('employee_id', employee.id)
-          .eq('date', todayDateStr)
-          .maybeSingle();
-
-        let shiftStartTime = null;
-        let shiftEndTime = null;
-        let shiftName = null;
-        let isOff = false;
-
-        if (tx) {
-          isOff = tx.is_off;
-          shiftStartTime = tx.custom_start_time || tx.shifts?.start_time;
-          shiftEndTime = tx.custom_end_time || tx.shifts?.end_time;
-          shiftName = tx.shifts?.name || (isOff ? 'วันหยุด (OFF)' : 'กะงาน');
-        } else {
-          // 2. Check Overrides
-          const { data: override } = await supabase
-            .from('roster_overrides')
+        // Today's slots: roster rows (any status, possibly MAIN + SPLIT/OT) win,
+        // else the weekly template (Sunday = 0). Lateness uses the slot this check-in
+        // belongs to (split day: the later slot when it starts within 2 h; see slotForCheckIn).
+        const [{ data: txs }, { data: templates }, { data: catalog }] = await Promise.all([
+          supabase
+            .from('roster_transactions')
             .select('*')
             .eq('employee_id', employee.id)
-            .eq('date', todayDateStr)
-            .maybeSingle();
+            .eq('date', todayDateStr),
+          supabase
+            .from('employee_schedules')
+            .select('employee_id, day_of_week, shift_id, is_off')
+            .eq('employee_id', employee.id)
+            .eq('day_of_week', templateDow(todayDateStr)),
+          supabase.from('shifts').select('*')
+        ]);
 
-          if (override) {
-            isOff = override.is_off;
-            shiftStartTime = override.custom_start_time;
-            shiftEndTime = override.custom_end_time;
-            shiftName = 'กะพิเศษ (Override)';
-          } else {
-            // 3. Check Weekly Schedule (day_of_week in DB: 0=Sun, 1=Mon, ..., 6=Sat)
-            const { data: weekly } = await supabase
-              .from('employee_schedules')
-              .select('shift_id, is_off, shifts(*)')
-              .eq('employee_id', employee.id)
-              .eq('day_of_week', dayOfWeek)
-              .maybeSingle();
+        const slots = effectiveDaySlots({
+          txs: txs || [],
+          template: templateRowFor(templates || [], employee.id, todayDateStr),
+          shifts: catalog || []
+        });
+        const primary = slotForCheckIn(slots, timeFormatted);
 
-            if (weekly) {
-              isOff = weekly.is_off;
-              shiftStartTime = weekly.shifts?.start_time;
-              shiftEndTime = weekly.shifts?.end_time;
-              shiftName = weekly.shifts?.name || 'กะประจำ';
-            }
-          }
-        }
-
-        if (isOff) {
+        if (primary && primary.isOff) {
           statusCategory = 'OFF_DAY';
           statusLabel = 'เข้างานวันหยุด (ทำงานกะพิเศษ 🌟)';
           shiftInfo = { name: 'วันหยุด (OFF)', startTime: null, endTime: null, isOff: true };
-        } else if (shiftStartTime) {
-          const [sh, sm] = shiftStartTime.split(':').map(Number);
-          const shiftStartMins = sh * 60 + sm;
-          const diff = punchMinutes - shiftStartMins;
+        } else if (primary && primary.hasTime) {
+          const diff = minutesAfter(timeFormatted, primary.start);
 
           shiftInfo = {
-            name: shiftName,
-            startTime: shiftStartTime.slice(0, 5),
-            endTime: shiftEndTime ? shiftEndTime.slice(0, 5) : null,
+            name: primary.label,
+            startTime: primary.start,
+            endTime: primary.end || null,
             isOff: false
           };
 
@@ -294,7 +260,7 @@ export async function POST(request) {
       // not a late arrival. Staff check out when they step out so the gap shows in the system.
       if (lastLog && lastLog.action_type === 'check_out') {
         const lastOut = new Date(lastLog.timestamp);
-        const sameBkkDay = lastOut.toLocaleDateString('sv-SE', { timeZone: 'Asia/Bangkok' }) === todayDateStr;
+        const sameBkkDay = bkkDateStr(lastOut) === todayDateStr;
         const awayMins = Math.floor((serverNow - lastOut) / 60000);
         if (sameBkkDay && awayMins >= 0 && awayMins < 12 * 60) {
           const h = Math.floor(awayMins / 60);

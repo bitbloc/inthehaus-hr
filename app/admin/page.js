@@ -2,11 +2,11 @@
 import React, { useEffect, useState, useMemo, useReducer } from "react";
 import { supabase } from "../../lib/supabaseClient";
 import { useRealtimeSync } from "../../lib/useRealtimeSync";
-import { format, parseISO, startOfMonth, endOfMonth, differenceInMinutes, startOfWeek, addDays, subDays } from "date-fns";
+import { format, parseISO, startOfMonth, endOfMonth, startOfWeek, addDays } from "date-fns";
 import { th } from "date-fns/locale";
-import * as XLSX from 'xlsx';
-import { calculatePayroll } from "../../utils/payroll";
-import { getEffectiveDailyRoster } from "../../utils/roster_logic";
+import { templateDow, templateRowFor, activeShifts, shiftColorClasses, hhmm } from "../../utils/shiftCatalog";
+import { buildLeaveCells } from "../../utils/leaveRoster";
+import { createShiftLookup, describeLogStatus } from "../../utils/shiftStatus";
 import { formatDate, formatCurrency, formatTime } from "../../utils/format";
 
 // --- Nendo UI Kit ---
@@ -25,6 +25,7 @@ import MeetingNotesManager from "./_components/MeetingNotesManager";
 import KpiManager from "./_components/KpiManager";
 import { useAdminAuth } from "./AdminAuthContext";
 import { adminFetch } from "../../lib/adminFetch";
+import ShiftCatalogManager from "./_components/ShiftCatalogManager";
 
 // --- Reducer for Cleaner State ---
 const initialState = {
@@ -36,10 +37,11 @@ const initialState = {
     leaveRequests: [],
     jobApplications: [],
     swapRequests: [],
-    rosterOverrides: [],
     transactions: [],
+    // Current week (Mon–Sun) for the dashboard, independent of selectedMonth
+    weekTransactions: [],
+    weekLogs: [],
     announcements: [],
-    payrollConfig: { ot_rate: 60, double_shift_rate: 1000 },
     deductions: [],
     // Individual History
     individualLogs: [],
@@ -49,14 +51,6 @@ const initialState = {
 function dataReducer(state, action) {
     switch (action.type) {
         case 'SET_DATA': return { ...state, ...action.payload };
-        // Optimistic Updates
-        case 'UPDATE_SCHEDULE': {
-            const { empId, day, schedule } = action.payload;
-            const newSchedules = { ...state.schedules };
-            if (!newSchedules[empId]) newSchedules[empId] = {};
-            newSchedules[empId][day] = schedule;
-            return { ...state, schedules: newSchedules };
-        }
         default: return state;
     }
 }
@@ -158,6 +152,29 @@ export default function AdminDashboard() {
         dispatch({ type: 'SET_DATA', payload: { transactions: txs || [] } });
     };
 
+    // Dashboard "today" + "this week" (Mon–Sun) must not depend on selectedMonth:
+    // a week that crosses a month boundary needs rows from the other month too.
+    const fetchDashboardWeek = async () => {
+        const mon = startOfWeek(new Date(), { weekStartsOn: 1 });
+        const monStr = format(mon, 'yyyy-MM-dd');
+        const sunStr = format(addDays(mon, 6), 'yyyy-MM-dd');
+        // logs: the day before Monday (overnight) through the morning after Sunday, Bangkok time
+        const logFrom = new Date(`${format(addDays(mon, -1), 'yyyy-MM-dd')}T00:00:00+07:00`).toISOString();
+        const logTo = new Date(`${format(addDays(mon, 7), 'yyyy-MM-dd')}T12:00:00+07:00`).toISOString();
+        const [{ data: txs }, { data: logs }] = await Promise.all([
+            supabase.from("roster_transactions")
+                .select("*, shifts(id, name, start_time, end_time)")
+                .gte("date", monStr)
+                .lte("date", sunStr),
+            supabase.from("attendance_logs")
+                .select("*, employees(name)")
+                .gte("timestamp", logFrom)
+                .lte("timestamp", logTo)
+                .order("timestamp", { ascending: false })
+        ]);
+        dispatch({ type: 'SET_DATA', payload: { weekTransactions: txs || [], weekLogs: logs || [] } });
+    };
+
     const fetchLogs = async () => {
         const startDate = startOfMonth(parseISO(selectedMonth + "-01")).toISOString();
         const endDate = endOfMonth(parseISO(selectedMonth + "-01")).toISOString();
@@ -189,8 +206,7 @@ export default function AdminDashboard() {
             if (l.action_type === 'absent') absent++;
             else if (l.action_type === 'check_in') {
                 workDaysSet.add(l.timestamp.split('T')[0]);
-                const status = getShiftStatus(l);
-                if (status.label.includes('Late')) late++;
+                if (getShiftStatus(l).isLate) late++;
             }
         });
         dispatch({ type: 'SET_DATA', payload: { individualStats: { work_days: workDaysSet.size, late, absent } } });
@@ -201,11 +217,6 @@ export default function AdminDashboard() {
         fetchData('shifts', 'shifts');
         fetchEmployees();
         fetchSchedules();
-        supabase.from('payroll_config').select('*').then(({ data }) => {
-            const config = { ot_rate: 60, double_shift_rate: 1000 };
-            data?.forEach(item => config[item.key] = item.value);
-            dispatch({ type: 'SET_DATA', payload: { payrollConfig: config } });
-        });
     }, []);
 
     useEffect(() => {
@@ -213,6 +224,7 @@ export default function AdminDashboard() {
         if (activeTab === 'dashboard') {
             fetchLogs();
             fetchTransactions();
+            fetchDashboardWeek();
             fetchData('leave_requests', 'leaveRequests');
             fetchData('job_applications', 'jobApplications');
             supabase.from('shift_swap_requests').select('*, requester:employees!requester_id(name, position), peer:employees!target_peer_id(name), shift:shifts!old_shift_id(name, start_time, end_time)').order('created_at', { ascending: false })
@@ -221,12 +233,11 @@ export default function AdminDashboard() {
                 .then(({ data }) => dispatch({ type: 'SET_DATA', payload: { pendingEmployees: data || [] } }));
         }
         if (activeTab === 'payroll') { fetchLogs(); fetchData('payroll_deductions', 'deductions'); fetchTransactions(); }
-        if (activeTab === 'roster') { fetchSchedules(); fetchData('roster_overrides', 'rosterOverrides'); }
+        if (activeTab === 'roster') fetchSchedules();
         if (activeTab === 'requests') fetchData('leave_requests', 'leaveRequests');
         if (activeTab === 'shift_manage') {
             supabase.from('shift_swap_requests').select('*, requester:employees!requester_id(name, position), peer:employees!target_peer_id(name), shift:shifts!old_shift_id(name, start_time, end_time)').order('created_at', { ascending: false })
                 .then(({ data }) => dispatch({ type: 'SET_DATA', payload: { swapRequests: data || [] } }));
-            fetchData('roster_overrides', 'rosterOverrides');
         }
         if (activeTab === 'announcements') fetchData('announcements', 'announcements');
         if (activeTab === 'applications') fetchData('job_applications', 'jobApplications');
@@ -246,6 +257,7 @@ export default function AdminDashboard() {
         if (activeTab === 'dashboard') {
             fetchLogs();
             fetchTransactions();
+            fetchDashboardWeek();
             fetchData('leave_requests', 'leaveRequests');
         } else if (activeTab === 'payroll') {
             fetchLogs();
@@ -259,26 +271,6 @@ export default function AdminDashboard() {
         }
     }, [activeTab, selectedMonth, selectedEmpId]);
 
-    // --- Payroll Memoization ---
-    const payrollData = useMemo(() => {
-        if (!data.employees.length) return [];
-        const flatSchedules = [];
-        if (data.schedules) {
-            Object.values(data.schedules).forEach(empScheds => {
-                if (empScheds) {
-                    Object.values(empScheds).forEach(s => {
-                        if (s) flatSchedules.push(s);
-                    });
-                }
-            });
-        }
-        // No draft stage (owner, 2026-11-25): every roster row counts
-        return calculatePayroll(
-            data.employees, data.logs, data.transactions || [], data.shifts,
-            data.payrollConfig, data.deductions, selectedMonth,
-            flatSchedules
-        );
-    }, [data.employees, data.logs, data.transactions, data.shifts, data.payrollConfig, data.deductions, selectedMonth, data.schedules]);
 
 
     // --- Actions ---
@@ -347,21 +339,6 @@ export default function AdminDashboard() {
         }
     };
 
-    // Roster Action
-    const handleUpdateSchedule = async (empId, day, shiftId, isOff) => {
-        // Optimistic Update
-        const optimisticSchedule = { employee_id: empId, day_of_week: day, shift_id: isOff ? null : shiftId, is_off: isOff };
-        dispatch({ type: 'UPDATE_SCHEDULE', payload: { empId, day, schedule: optimisticSchedule } });
-
-        const { error } = await supabase.from("employee_schedules").upsert({
-            employee_id: empId, day_of_week: day, shift_id: isOff ? null : shiftId, is_off: isOff
-        }, { onConflict: 'employee_id, day_of_week' });
-
-        if (error) {
-            alert("Error updating schedule");
-            fetchSchedules(); // Revert
-        }
-    };
     const handleNotifySchedule = async () => { if (confirm("ส่งตารางงานเข้า LINE?")) try { await adminFetch('/api/notify-schedule', { method: 'POST' }); alert("ส่งแล้ว"); } catch (e) { } };
 
     // Employee Action
@@ -427,95 +404,75 @@ export default function AdminDashboard() {
         fetchData('shift_swap_requests', 'swapRequests');
     };
 
+    // --- Roster writes of the leave flows: one rule (utils/leaveRoster), sent to
+    // /api/roster/bulk SAVE_CELLS (replace-the-cell semantics, admin session).
+    /** Cells for approved leaves: leaver OFF; replacement takes the leaver's working slots. */
+    const buildLeaveRosterCells = async (reqs) => {
+        const cells = [];
+        const notes = [];
+        for (const req of reqs) {
+            let leaverRows = [];
+            let leaverTemplate = null;
+            if (req.replacement_employee_id) {
+                // Read the leaver's slots BEFORE anything is written
+                const [{ data: rows, error: rowsErr }, { data: tmpl, error: tmplErr }] = await Promise.all([
+                    supabase.from('roster_transactions')
+                        .select('employee_id, date, slot_type, shift_id, is_off, custom_start_time, custom_end_time')
+                        .eq('employee_id', req.employee_id)
+                        .eq('date', req.leave_date),
+                    supabase.from('employee_schedules')
+                        .select('employee_id, day_of_week, shift_id, is_off')
+                        .eq('employee_id', req.employee_id)
+                        .eq('day_of_week', templateDow(req.leave_date))
+                ]);
+                if (rowsErr) throw rowsErr;
+                if (tmplErr) throw tmplErr;
+                leaverRows = rows || [];
+                leaverTemplate = templateRowFor(tmpl || [], req.employee_id, req.leave_date);
+            }
+            const r = buildLeaveCells({
+                leaverId: req.employee_id,
+                replacementId: req.replacement_employee_id || null,
+                dateStr: req.leave_date,
+                leaverRows,
+                leaverTemplate,
+                shifts: data.shifts
+            });
+            cells.push(...r.cells);
+            if (r.note) notes.push(`${req.leave_date}: ${r.note}`);
+        }
+        return { cells, notes };
+    };
+
+    /** Write approved leaves into the roster. Returns { ok, notes }. */
+    const syncLeavesToRoster = async (reqs) => {
+        try {
+            const { cells, notes } = await buildLeaveRosterCells(reqs);
+            if (cells.length === 0) return { ok: true, notes };
+            const res = await adminFetch('/api/roster/bulk', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'SAVE_CELLS', cells })
+            });
+            const result = await res.json().catch(() => ({}));
+            if (!res.ok || !result.success) throw new Error(result.message || 'บันทึกตารางเวรไม่สำเร็จ');
+            return { ok: true, notes };
+        } catch (e) {
+            console.error('Leave roster sync failed:', e);
+            return { ok: false, notes: [], message: e.message };
+        }
+    };
+
     // Requests Action
     const handleLeaveAction = async (req, newStatus) => {
         if (!confirm(`Confirm ${newStatus}?`)) return;
         const { error } = await supabase.from('leave_requests').update({ status: newStatus }).eq('id', req.id);
         if (!error) {
             if (newStatus === 'approved') {
-                // 1. Mark leaving employee as OFF
-                await supabase.from('roster_overrides').upsert({
-                    employee_id: req.employee_id,
-                    date: req.leave_date,
-                    is_off: true
-                });
-
-                await supabase.from('roster_transactions').upsert({
-                    employee_id: req.employee_id,
-                    date: req.leave_date,
-                    is_off: true,
-                    slot_type: 'MAIN',
-                    status: 'PUBLISHED'
-                }, { onConflict: 'employee_id, date, slot_type' });
-
-                // 2. If there is a replacement, assign the leaving employee's shift to them
-                if (req.replacement_employee_id) {
-                    let originalShiftId = null;
-                    let originalStart = null;
-                    let originalEnd = null;
-
-                    // Query original shift from roster_transactions
-                    const { data: tx } = await supabase
-                        .from('roster_transactions')
-                        .select('shift_id, custom_start_time, custom_end_time')
-                        .eq('employee_id', req.employee_id)
-                        .eq('date', req.leave_date)
-                        .eq('slot_type', 'MAIN')
-                        .eq('status', 'PUBLISHED')
-                        .eq('is_off', false)
-                        .maybeSingle();
-
-                    if (tx && tx.shift_id) {
-                        originalShiftId = tx.shift_id;
-                        originalStart = tx.custom_start_time;
-                        originalEnd = tx.custom_end_time;
-                    } else {
-                        // Fallback: Check template schedule
-                        const dayOfWeek = (new Date(req.leave_date).getDay() + 6) % 7; // Map JS getDay() (0=Sun, 1=Mon) to DB day_of_week (0=Mon, 6=Sun)
-                        const { data: sched } = await supabase
-                            .from('employee_schedules')
-                            .select('shift_id')
-                            .eq('employee_id', req.employee_id)
-                            .eq('day_of_week', dayOfWeek)
-                            .eq('is_off', false)
-                            .maybeSingle();
-
-                        if (sched && sched.shift_id) {
-                            originalShiftId = sched.shift_id;
-                            const { data: shiftObj } = await supabase
-                                .from('shifts')
-                                .select('start_time, end_time')
-                                .eq('id', sched.shift_id)
-                                .single();
-                            if (shiftObj) {
-                                originalStart = shiftObj.start_time;
-                                originalEnd = shiftObj.end_time;
-                            }
-                        }
-                    }
-
-                    if (originalShiftId) {
-                        await supabase.from('roster_overrides').upsert({
-                            employee_id: req.replacement_employee_id,
-                            date: req.leave_date,
-                            shift_id: originalShiftId,
-                            is_off: false,
-                            custom_start_time: originalStart,
-                            custom_end_time: originalEnd
-                        });
-
-                        await supabase.from('roster_transactions').upsert({
-                            employee_id: req.replacement_employee_id,
-                            date: req.leave_date,
-                            shift_id: originalShiftId,
-                            is_off: false,
-                            custom_start_time: originalStart,
-                            custom_end_time: originalEnd,
-                            slot_type: 'MAIN',
-                            status: 'PUBLISHED'
-                        }, { onConflict: 'employee_id, date, slot_type' });
-                    }
-                }
+                // Leaver OFF; the replacement takes all of the leaver's working slots
+                const sync = await syncLeavesToRoster([req]);
+                if (!sync.ok) alert(`อนุมัติแล้ว แต่ปรับตารางเวรไม่สำเร็จ: ${sync.message || ''}`);
+                else if (sync.notes.length > 0) alert(sync.notes.join('\n'));
             }
             try {
                 const repName = req.replacement_employee?.nickname || req.replacement_employee?.name || "";
@@ -555,28 +512,15 @@ export default function AdminDashboard() {
                 .in('id', idsToDelete);
             if (delErr) throw delErr;
 
-            // 2. Clean up roster overrides
-            await supabase
-                .from('roster_overrides')
-                .delete()
-                .eq('employee_id', req.employee_id)
-                .in('date', datesToDelete);
-
-            // 3. Clean up roster transactions
+            // 2. Clean up roster transactions
             await supabase
                 .from('roster_transactions')
                 .delete()
                 .eq('employee_id', req.employee_id)
                 .in('date', datesToDelete);
 
-            // 4. Clean up replacements roster overrides & transactions
+            // 3. Clean up the replacement's roster transactions
             for (const repId of replacementIds) {
-                await supabase
-                    .from('roster_overrides')
-                    .delete()
-                    .eq('employee_id', repId)
-                    .in('date', datesToDelete);
-
                 await supabase
                     .from('roster_transactions')
                     .delete()
@@ -621,16 +565,10 @@ export default function AdminDashboard() {
                 .in('id', idsToDelete);
             if (delErr) throw delErr;
 
-            // 2. Clean up roster overrides and transactions for each leave
+            // 2. Clean up roster transactions for each leave
             for (const req of leaves) {
                 const datesToDelete = [req.leave_date];
                 const replacementIds = req.replacement_employee_id ? [req.replacement_employee_id] : [];
-
-                await supabase
-                    .from('roster_overrides')
-                    .delete()
-                    .eq('employee_id', req.employee_id)
-                    .in('date', datesToDelete);
 
                 await supabase
                     .from('roster_transactions')
@@ -639,12 +577,6 @@ export default function AdminDashboard() {
                     .in('date', datesToDelete);
 
                 for (const repId of replacementIds) {
-                    await supabase
-                        .from('roster_overrides')
-                        .delete()
-                        .eq('employee_id', repId)
-                        .in('date', datesToDelete);
-
                     await supabase
                         .from('roster_transactions')
                         .delete()
@@ -702,69 +634,15 @@ export default function AdminDashboard() {
 
             if (error) throw error;
 
-            // If auto-approved, sync to roster
-            if (adminLeaveForm.status === 'approved' && insertedData) {
-                for (const req of insertedData) {
-                    // Mark leaving employee as OFF
-                    await supabase.from('roster_overrides').upsert({
-                        employee_id: req.employee_id,
-                        date: req.leave_date,
-                        is_off: true
-                    });
-
-                    await supabase.from('roster_transactions').upsert({
-                        employee_id: req.employee_id,
-                        date: req.leave_date,
-                        is_off: true,
-                        slot_type: 'MAIN',
-                        status: 'PUBLISHED'
-                    }, { onConflict: 'employee_id, date, slot_type' });
-
-                    // If replacement, assign shift
-                    if (req.replacement_employee_id) {
-                        const dayOfWeek = (new Date(req.leave_date).getDay() + 6) % 7;
-                        const { data: sched } = await supabase
-                            .from('employee_schedules')
-                            .select('shift_id')
-                            .eq('employee_id', req.employee_id)
-                            .eq('day_of_week', dayOfWeek)
-                            .eq('is_off', false)
-                            .maybeSingle();
-
-                        if (sched?.shift_id) {
-                            const { data: shiftObj } = await supabase
-                                .from('shifts')
-                                .select('start_time, end_time')
-                                .eq('id', sched.shift_id)
-                                .single();
-
-                            if (shiftObj) {
-                                await supabase.from('roster_overrides').upsert({
-                                    employee_id: req.replacement_employee_id,
-                                    date: req.leave_date,
-                                    shift_id: sched.shift_id,
-                                    is_off: false,
-                                    custom_start_time: shiftObj.start_time,
-                                    custom_end_time: shiftObj.end_time
-                                });
-
-                                await supabase.from('roster_transactions').upsert({
-                                    employee_id: req.replacement_employee_id,
-                                    date: req.leave_date,
-                                    shift_id: sched.shift_id,
-                                    is_off: false,
-                                    custom_start_time: shiftObj.start_time,
-                                    custom_end_time: shiftObj.end_time,
-                                    slot_type: 'MAIN',
-                                    status: 'PUBLISHED'
-                                }, { onConflict: 'employee_id, date, slot_type' });
-                            }
-                        }
-                    }
-                }
+            // If auto-approved, sync to roster (same rule as every other leave flow)
+            let rosterNote = '';
+            if (adminLeaveForm.status === 'approved' && insertedData && insertedData.length > 0) {
+                const sync = await syncLeavesToRoster(insertedData);
+                if (!sync.ok) rosterNote = `\n⚠️ ปรับตารางเวรไม่สำเร็จ: ${sync.message || ''}`;
+                else if (sync.notes.length > 0) rosterNote = `\n${sync.notes.join('\n')}`;
             }
 
-            alert(`✅ เพิ่มใบลาจำนวน ${dates.length} วัน สำเร็จ! (สถานะ: ${adminLeaveForm.status === 'approved' ? 'อนุมัติแล้ว + Sync Roster' : adminLeaveForm.status === 'pending' ? 'รออนุมัติ' : 'ปฏิเสธ'})`);
+            alert(`✅ เพิ่มใบลาจำนวน ${dates.length} วัน สำเร็จ! (สถานะ: ${adminLeaveForm.status === 'approved' ? 'อนุมัติแล้ว + Sync Roster' : adminLeaveForm.status === 'pending' ? 'รออนุมัติ' : 'ปฏิเสธ'})${rosterNote}`);
             setShowAdminLeaveModal(false);
             setAdminLeaveForm({
                 empId: "", startDate: format(new Date(), "yyyy-MM-dd"), endDate: format(new Date(), "yyyy-MM-dd"),
@@ -880,11 +758,8 @@ export default function AdminDashboard() {
         fetchData('job_applications', 'jobApplications');
     };
 
-    // Settings Action
-    const handleUpdateShift = async (id, field, val) => {
-        await supabase.from("shifts").update({ [field]: val }).eq("id", id);
-        fetchData('shifts', 'shifts');
-    };
+    // Settings: the shift catalog is edited only in ShiftCatalogManager
+    const [showShiftCatalog, setShowShiftCatalog] = useState(false);
 
     const handleSaveStaff = async (staffData) => {
         try {
@@ -919,132 +794,16 @@ export default function AdminDashboard() {
         setShowStaffModal(true);
     };
 
-    // Excel
-    // Excel
-    const handleExportExcel = () => {
-        if (!payrollData || payrollData.length === 0) return alert("No data to export");
-
-        const exportRows = [];
-
-        payrollData.forEach(p => {
-            // Add Header Row for Employee (Optional, or just flatten)
-            // Flattening is better for data analysis.
-            p.dailyDetails.forEach(day => {
-                exportRows.push({
-                    "Date": day.date,
-                    "Employee": p.emp.name,
-                    "Position": p.emp.position || '-',
-                    "Shift": day.shift,
-                    "Time In": day.in,
-                    "Time Out": day.out,
-                    "Wage": day.wage || 0,
-                    "OT Pay": day.ot || 0,
-                    "OT Hrs": day.ot_hours || 0,
-                    "Status": day.status
-                });
-            });
-        });
-
-        const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.json_to_sheet(exportRows);
-
-        // Column Widths
-        const wscols = [
-            { wch: 12 }, // Date
-            { wch: 20 }, // Employee
-            { wch: 15 }, // Position
-            { wch: 15 }, // Shift
-            { wch: 10 }, // In
-            { wch: 10 }, // Out
-            { wch: 10 }, // Wage
-            { wch: 10 }, // OT Pay
-            { wch: 10 }, // OT Hrs
-            { wch: 15 }  // Status
-        ];
-        ws['!cols'] = wscols;
-
-        XLSX.utils.book_append_sheet(wb, ws, "Payroll_Detailed");
-        XLSX.writeFile(wb, `Payroll_Detailed_${selectedMonth}.xlsx`);
-    };
-
     // --- Helpers ---
-    const getShiftStatus = (log) => {
-        const date = new Date(log.timestamp);
-        const logDateLocalStr = format(date, 'yyyy-MM-dd');
-        const hour = date.getHours();
-        
-        // 0. Detect Overnight Check-out (punched between 00:00 and 06:00 AM)
-        if (log.action_type === 'check_out' && hour >= 0 && hour < 6) {
-            const yesterdayDate = subDays(date, 1);
-            const yesterdayStr = format(yesterdayDate, 'yyyy-MM-dd');
-            
-            // Check if there was a check-in within the last 18 hours
-            const priorCheckin = (data.logs || []).find(l => 
-                String(l.employee_id) === String(log.employee_id) && 
-                l.action_type === 'check_in' && 
-                new Date(l.timestamp) < date &&
-                (date - new Date(l.timestamp)) <= (18 * 60 * 60 * 1000)
-            );
-            
-            const targetDateStr = priorCheckin ? format(new Date(priorCheckin.timestamp), 'yyyy-MM-dd') : yesterdayStr;
-            const targetDateObj = parseISO(targetDateStr);
+    // One shared rule (utils/shiftStatus): resolved slots (custom times first), roster rows
+    // of any status → weekly template (Sunday = 0), lateness vs the earliest slot + LATE_GRACE_MINUTES.
+    const shiftLookup = useMemo(() => createShiftLookup({
+        txs: data.transactions,
+        templates: data.schedules,
+        shifts: data.shifts
+    }), [data.transactions, data.schedules, data.shifts]);
 
-            return {
-                label: `ออกกะเมื่อวาน (${formatDate(targetDateObj)})`,
-                color: 'purple',
-                isOvernight: true,
-                shiftDate: targetDateStr
-            };
-        }
-
-        // 1. Check roster transaction override first (draft or published)
-        const tx = data.transactions?.find(t => 
-            String(t.employee_id) === String(log.employee_id) && 
-            t.date === logDateLocalStr
-        );
-
-        if (tx) {
-            if (tx.is_off) {
-                return log.action_type === 'check_in' 
-                    ? { label: 'Off Day Work', color: 'purple' } 
-                    : { label: 'Out', color: 'slate' };
-            }
-            const shift = data.shifts?.find(s => s.id === tx.shift_id);
-            const startTimeStr = tx.custom_start_time || shift?.start_time;
-            if (!startTimeStr) return { label: '-', color: 'slate' };
-            
-            const [sh, sm] = startTimeStr.split(':');
-            const shiftStart = new Date(date);
-            shiftStart.setHours(sh, sm, 0, 0);
-            
-            if (log.action_type === 'check_in') {
-                const diff = differenceInMinutes(date, shiftStart);
-                return diff > 15 ? { label: `Late +${diff}m`, color: 'amber' } : { label: 'On Time', color: 'emerald' };
-            }
-            return { label: 'Out', color: 'slate' };
-        }
-
-        // 2. Fallback to weekly schedule
-        const schedule = data.schedules[log.employee_id]?.[date.getDay()];
-        if (!schedule) return { label: '-', color: 'slate' };
-        if (schedule.is_off) {
-            return log.action_type === 'check_in' 
-                ? { label: 'Off Day Work', color: 'purple' } 
-                : { label: 'Out', color: 'slate' };
-        }
-        if (!schedule.shifts) return { label: '-', color: 'slate' };
-        if (log.action_type === 'absent') return { label: 'Absent', color: 'rose' };
-
-        const [sh, sm] = schedule.shifts.start_time.split(':');
-        const shiftStart = new Date(date);
-        shiftStart.setHours(sh, sm, 0, 0);
-
-        if (log.action_type === 'check_in') {
-            const diff = differenceInMinutes(date, shiftStart);
-            return diff > 15 ? { label: `Late +${diff}m`, color: 'amber' } : { label: 'On Time', color: 'emerald' };
-        }
-        return { label: 'Out', color: 'slate' };
-    };
+    const getShiftStatus = (log) => describeLogStatus(shiftLookup, log, { logs: data.logs });
 
     // --- Staff Tab (Active & Pending) ---
     useEffect(() => {
@@ -1055,28 +814,7 @@ export default function AdminDashboard() {
         }
     }, [activeTab]);
 
-    const draftWeeks = useMemo(() => {
-        // Group draft transactions by their week start (Monday)
-        const weeks = {};
-        data.transactions?.forEach(tx => {
-            if (tx.status === 'DRAFT') {
-                const txDate = parseISO(tx.date);
-                const mon = startOfWeek(txDate, { weekStartsOn: 1 });
-                const monStr = format(mon, 'yyyy-MM-dd');
-                if (dismissedDraftWeeks.includes(monStr)) return;
-                if (!weeks[monStr]) {
-                    const sun = addDays(mon, 6);
-                    weeks[monStr] = {
-                        start: monStr,
-                        end: format(sun, 'yyyy-MM-dd'),
-                        count: 0
-                    };
-                }
-                weeks[monStr].count++;
-            }
-        });
-        return Object.values(weeks).sort((a, b) => a.start.localeCompare(b.start));
-    }, [data.transactions, dismissedDraftWeeks]);
+    // (draft-week grouping removed: there is no draft stage; roster rows are never filtered by status)
 
 
 
@@ -1253,7 +991,6 @@ export default function AdminDashboard() {
                             data={data}
                             selectedMonth={selectedMonth}
                             setSelectedMonth={setSelectedMonth}
-                            draftWeeks={draftWeeks}
                             dismissedDraftWeeks={dismissedDraftWeeks}
                             setDismissedDraftWeeks={setDismissedDraftWeeks}
                             handlePublishRoster={handlePublishRoster}
@@ -1432,7 +1169,7 @@ export default function AdminDashboard() {
                             try {
                                 const days = ["วันอาทิตย์", "วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์"];
                                 const months = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
-                                const dateObj = new Date(dateStr);
+                                const dateObj = parseISO(dateStr);
                                 const dayName = days[dateObj.getDay()];
                                 const dayNum = dateObj.getDate();
                                 const monthName = months[dateObj.getMonth()];
@@ -1845,8 +1582,8 @@ export default function AdminDashboard() {
                                                     className={`flex-1 p-3 text-xs font-semibold border-2 transition-colors duration-150 ${
  adminLeaveForm.status === s.id
  ? s.id === 'approved'
- ? 'bg-paper-2 border-plum text-plum ring-2 ring-emerald-200'
- : 'bg-paper-2 border-plum text-plum ring-2 ring-amber-200'
+ ? 'bg-paper-2 border-plum text-plum ring-2 ring-plum/30'
+ : 'bg-paper-2 border-plum text-plum ring-2 ring-plum/30'
  : 'bg-paper-2 border-rule text-neutral hover:bg-paper-2'
  }`}
                                                 >
@@ -2418,98 +2155,47 @@ export default function AdminDashboard() {
                                         ตั้งค่ากะงานและค่าจ้างมาตรฐาน
                                     </h2>
                                     <p className="text-xs text-neutral mt-1">
-                                        กำหนดช่วงเวลาทำงาน ทำงาน, เวลาพัก, และเรทค่าจ้างมาตรฐานเริ่มต้นสำหรับแต่ละกะ
+                                        กะที่ใช้งานอยู่ตอนนี้ แก้ไข เพิ่ม หรือปิดกะได้ที่ปุ่ม &quot;จัดการกะ&quot;
                                     </p>
                                 </div>
                                 <button
-                                    onClick={async () => {
-                                        const name = prompt("ระบุชื่อกะงานใหม่ (เช่น กะพิเศษ / Prep Shift):");
-                                        if (!name) return;
-                                        const startTime = prompt("เวลาเริ่ม (HH:mm):", "12:00") || "12:00";
-                                        const endTime = prompt("เวลาสิ้นสุด (HH:mm):", "21:00") || "21:00";
-                                        const rate = Number(prompt("อัตราค่าจ้างประจำกะ (บาท):", "380")) || 380;
-                                        
-                                        const { error } = await supabase.from('shifts').insert({
-                                            name,
-                                            start_time: startTime,
-                                            end_time: endTime,
-                                            rate,
-                                            break_minutes: 60,
-                                            is_active: true
-                                        });
-                                        if (!error) fetchData('shifts', 'shifts');
-                                    }}
+                                    type="button"
+                                    onClick={() => setShowShiftCatalog(true)}
                                     className="flex items-center gap-1.5 px-4 py-2 bg-plum hover:bg-plum-2 text-cream text-xs font-semibold transition-colors duration-150 cursor-pointer"
                                 >
-                                    + เพิ่มกะงานใหม่
+                                    จัดการกะ
                                 </button>
                             </div>
 
+                            {/* Read-only list of active shifts (name, time, colour) */}
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                {data.shifts.map(s => (
-                                    <div key={s.id} className="p-4 bg-cream border border-charcoal space-y-3">
-                                        <div className="flex items-center justify-between border-b border-rule pb-2.5">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-2.5 h-2.5 bg-plum"></div>
-                                                <input 
-                                                    type="text" 
-                                                    value={s.name} 
-                                                    onChange={e => handleUpdateShift(s.id, 'name', e.target.value)} 
-                                                    className="font-num font-semibold text-sm text-charcoal bg-transparent outline-none border-b border-transparent focus:border-plum transition-colors duration-150"
-                                                />
+                                {activeShifts(data.shifts).map(s => {
+                                    const c = shiftColorClasses(s.color);
+                                    return (
+                                        <div key={s.id} className="p-4 bg-cream border border-charcoal flex items-center justify-between gap-3">
+                                            <div className="flex items-center gap-2 min-w-0">
+                                                <span className={`w-2.5 h-2.5 shrink-0 ${c.dot}`} aria-hidden="true"></span>
+                                                <span className="font-num font-semibold text-sm text-charcoal truncate">{s.name}</span>
                                             </div>
-                                            <span className="text-xs font-num text-neutral">
-                                                ID: #{s.id}
+                                            <span className="text-xs font-num font-semibold text-plum shrink-0">
+                                                {hhmm(s.start_time)} - {hhmm(s.end_time)}
                                             </span>
                                         </div>
-
-                                        <div className="grid grid-cols-2 gap-3 text-xs font-num">
-                                            <div>
-                                                <label className="block text-xs text-neutral mb-1">เวลาเข้า - ออกงาน</label>
-                                                <div className="flex items-center gap-1.5 bg-cream p-1.5 border border-rule">
-                                                    <input 
-                                                        type="time" 
-                                                        value={s.start_time} 
-                                                        onChange={e => handleUpdateShift(s.id, 'start_time', e.target.value)} 
-                                                        className="w-full bg-transparent font-num text-center font-semibold text-charcoal outline-none text-xs" 
-                                                    />
-                                                    <span className="text-neutral text-xs"></span>
-                                                    <input 
-                                                        type="time" 
-                                                        value={s.end_time} 
-                                                        onChange={e => handleUpdateShift(s.id, 'end_time', e.target.value)} 
-                                                        className="w-full bg-transparent font-num text-center font-semibold text-charcoal outline-none text-xs" 
-                                                    />
-                                                </div>
-                                            </div>
-
-                                            <div>
-                                                <label className="block text-xs text-neutral mb-1">ค่าจ้างประจำกะ (บาท/กะ)</label>
-                                                <div className="flex items-center bg-cream p-1.5 border border-rule">
-                                                    <span className="text-neutral text-xs mr-1">฿</span>
-                                                    <input 
-                                                        type="number" 
-                                                        value={s.rate ?? ''} 
-                                                        placeholder="350"
-                                                        onChange={e => handleUpdateShift(s.id, 'rate', Number(e.target.value))} 
-                                                        className="w-full bg-transparent font-num font-semibold text-charcoal outline-none text-xs" 
-                                                    />
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        <div className="flex justify-between items-center text-xs font-num text-neutral pt-1">
-                                            <span>หักเวลาพัก: {s.break_minutes || 60} นาที</span>
-                                            <span className="text-plum font-semibold">
-                                                {s.start_time} - {s.end_time}
-                                            </span>
-                                        </div>
-                                    </div>
-                                ))}
+                                    );
+                                })}
+                                {activeShifts(data.shifts).length === 0 && (
+                                    <p className="text-xs text-neutral">ยังไม่มีกะที่เปิดใช้งาน</p>
+                                )}
                             </div>
                         </div>
                     )}
-                    
+
+                    <ShiftCatalogManager
+                        open={showShiftCatalog}
+                        onClose={() => setShowShiftCatalog(false)}
+                        onChanged={() => fetchData('shifts', 'shifts')}
+                    />
+
                     {/* --- YUZU AI --- */}
                     {activeTab === 'yuzu' && (
                         <YuzuKnowledgeManager />

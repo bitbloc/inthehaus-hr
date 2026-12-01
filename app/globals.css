@@ -58,6 +58,10 @@
   outline: 2px solid var(--color-plum);
   outline-offset: 2px;
 }
+/* On plum and charcoal bands a plum ring disappears (1:1): draw it in cream there. */
+.brand-v2 :is(.bg-plum, .bg-plum-2, .bg-charcoal, .bg-charcoal-2) :focus-visible {
+  outline-color: var(--color-cream);
+}
 
 :root {
   --background: oklch(96% 0.006 80);
