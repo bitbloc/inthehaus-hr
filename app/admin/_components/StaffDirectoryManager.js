@@ -18,6 +18,7 @@ export default function StaffDirectoryManager({
     onEditStaff,
     onDeleteStaff,
     onApproveStaff,
+    onLinkPending,
     onRefresh
 }) {
     // Search & Filter State
@@ -310,7 +311,15 @@ export default function StaffDirectoryManager({
                                         <td className="p-3 text-neutral text-xs">
                                             {emp.created_at ? new Date(emp.created_at).toLocaleDateString('th-TH') : '-'}
                                         </td>
-                                        <td className="p-3 text-right">
+                                        <td className="p-3 text-right whitespace-nowrap">
+                                            {onLinkPending && (
+                                                <button
+                                                    onClick={() => onLinkPending(emp)}
+                                                    className="px-3 py-1.5 mr-2 bg-cream border border-rule hover:border-charcoal text-charcoal text-xs font-semibold transition-colors duration-150 cursor-pointer"
+                                                >
+                                                    พนักงานเดิม เปลี่ยน LINE
+                                                </button>
+                                            )}
                                             <button
                                                 onClick={() => onApproveStaff ? onApproveStaff(emp) : onEditStaff(emp)}
                                                 className="px-3 py-1.5 bg-plum hover:bg-plum-2 text-cream font-num text-xs font-semibold transition-colors duration-150 cursor-pointer inline-flex items-center gap-1.5"

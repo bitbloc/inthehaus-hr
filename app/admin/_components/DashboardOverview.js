@@ -97,8 +97,8 @@ export default function DashboardOverview({
     handleFinalizeDay,
     setShowManualModal,
     setShowAdminLeaveModal,
-    setEditingStaff,
-    setShowStaffModal,
+    onApproveStaff,
+    onLinkPending,
     handleLeaveAction,
     handleSwapDecision,
     handleToggleLogAction,
@@ -1072,9 +1072,15 @@ export default function DashboardOverview({
                                         <div className="text-xs text-charcoal">
                                             <span className="font-semibold">{emp.name}</span> ได้สมัครบัญชีพนักงานเข้ามา รอคุณอนุมัติ
                                         </div>
-                                        <div className="flex justify-end pt-1">
+                                        <div className="flex flex-wrap gap-2 justify-end pt-1">
                                             <button
-                                                onClick={() => { setEditingStaff(emp); setShowStaffModal(true); }}
+                                                onClick={() => onLinkPending?.(emp)}
+                                                className="px-3 py-1.5 bg-cream border border-rule text-charcoal font-semibold text-xs hover:border-charcoal cursor-pointer transition-colors duration-150"
+                                            >
+                                                พนักงานเดิม เปลี่ยน LINE
+                                            </button>
+                                            <button
+                                                onClick={() => onApproveStaff?.(emp)}
                                                 className="px-3 py-1.5 bg-plum text-cream font-semibold text-xs border border-charcoal hover:bg-plum-2 cursor-pointer transition-colors duration-150"
                                             >
                                                 ตั้งค่า & อนุมัติบัญชี
