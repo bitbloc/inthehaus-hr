@@ -16,6 +16,7 @@ import { TabButton } from "./_components/ui/TabButton";
 import { Icons } from "./_components/ui/HausIcon";
 import { LongPressButton } from "./_components/ui/LongPressButton";
 import StaffModal from "./StaffModal";
+import LinkLineModal from "./_components/LinkLineModal";
 import StaffDirectoryManager from "./_components/StaffDirectoryManager";
 import YuzuKnowledgeManager from "./_components/YuzuKnowledgeManager";
 import DashboardOverview from "./_components/DashboardOverview";
@@ -789,9 +790,56 @@ export default function AdminDashboard() {
         }
     };
 
+    // Approving means switching the account on; the modal opens with that already set.
     const handleApproveStaff = (staff) => {
-        setEditingStaff(staff);
+        setEditingStaff({ ...staff, is_active: true });
         setShowStaffModal(true);
+    };
+
+    // A staff member who changed LINE accounts registers again as a new pending row.
+    // Move that LINE onto their existing profile and drop the duplicate request.
+    const [linkingPending, setLinkingPending] = useState(null);
+    const [linkBusy, setLinkBusy] = useState(false);
+
+    const refreshPendingEmployees = () =>
+        supabase.from("employees").select("*").eq("is_active", false).order("created_at", { ascending: false })
+            .then(({ data }) => dispatch({ type: 'SET_DATA', payload: { pendingEmployees: data || [] } }));
+
+    const handleLinkPendingToEmployee = async (pending, target) => {
+        const newLineId = pending?.line_user_id;
+        if (!newLineId || !target?.id) return;
+
+        setLinkBusy(true);
+        try {
+            // line_user_id is unique, so the pending row has to release it first.
+            const { data: removed, error: delErr } = await supabase
+                .from('employees').delete().eq('id', pending.id).eq('is_active', false).select('id');
+            if (delErr) throw delErr;
+            if (!removed?.length) throw new Error("ไม่พบคำขอสมัครนี้แล้ว ลองโหลดหน้าใหม่");
+
+            const patch = { line_user_id: newLineId };
+            // The bot ID follows the LINE account when it was the same account as before.
+            if (!target.line_bot_id || target.line_bot_id === target.line_user_id) patch.line_bot_id = newLineId;
+            if (pending.photo_url) patch.photo_url = pending.photo_url;
+
+            const { error: updErr } = await supabase.from('employees').update(patch).eq('id', target.id);
+            if (updErr) {
+                // Put the request back so the new LINE is not lost.
+                const restored = { ...pending };
+                delete restored.id;
+                await supabase.from('employees').insert(restored);
+                throw updErr;
+            }
+
+            setLinkingPending(null);
+            alert(`ผูก LINE ใหม่กับ ${target.name} แล้ว`);
+        } catch (e) {
+            alert("ผูก LINE ไม่สำเร็จ: " + e.message);
+        } finally {
+            setLinkBusy(false);
+            fetchEmployees();
+            refreshPendingEmployees();
+        }
     };
 
     // --- Helpers ---
@@ -999,8 +1047,8 @@ export default function AdminDashboard() {
                             handleFinalizeDay={handleFinalizeDay}
                             setShowManualModal={setShowManualModal}
                             setShowAdminLeaveModal={setShowAdminLeaveModal}
-                            setEditingStaff={setEditingStaff}
-                            setShowStaffModal={setShowStaffModal}
+                            onApproveStaff={handleApproveStaff}
+                            onLinkPending={setLinkingPending}
                             handleLeaveAction={handleLeaveAction}
                             handleSwapDecision={handleSwapDecision}
                             handleToggleLogAction={handleToggleLogAction}
@@ -1098,17 +1146,28 @@ export default function AdminDashboard() {
                                 onEditStaff={(emp) => { setEditingStaff(emp); setShowStaffModal(true); }}
                                 onDeleteStaff={handleDeleteEmployee}
                                 onApproveStaff={handleApproveStaff}
+                                onLinkPending={setLinkingPending}
                                 onRefresh={fetchEmployees}
-                            />
-                            <StaffModal 
-                                isOpen={showStaffModal} 
-                                onClose={() => { setShowStaffModal(false); setEditingStaff(null); }} 
-                                onSave={handleSaveStaff} 
-                                initialData={editingStaff} 
-                                isEditing={!!editingStaff} 
                             />
                         </div>
                     )}
+
+                    {/* Staff modals sit outside the tabs: the dashboard opens them too */}
+                    <StaffModal
+                        isOpen={showStaffModal}
+                        onClose={() => { setShowStaffModal(false); setEditingStaff(null); }}
+                        onSave={handleSaveStaff}
+                        initialData={editingStaff}
+                        isEditing={!!editingStaff}
+                    />
+                    <LinkLineModal
+                        key={linkingPending?.id ?? 'none'}
+                        pending={linkingPending}
+                        employees={data.employees}
+                        busy={linkBusy}
+                        onClose={() => { if (!linkBusy) setLinkingPending(null); }}
+                        onConfirm={handleLinkPendingToEmployee}
+                    />
 
                     {/* --- LEAVE REQUESTS --- */}
                     {activeTab === 'requests' && (() => {
