@@ -21,8 +21,8 @@ let logId = 0;
 const punch = (date, hhmm, type) => ({ id: ++logId, employee_id: EMP.id, action_type: type, timestamp: ts(date, hhmm) });
 const row = (date, extra) => ({ employee_id: EMP.id, date, slot_type: 'MAIN', is_off: false, status: 'PUBLISHED', ...extra });
 
-function run({ txs = [], logs = [], templates = [] }) {
-    const [res] = calculatePayroll([EMP], logs, txs, SHIFTS, CONFIG, [], MONTH, templates);
+function run({ txs = [], logs = [], templates = [], month = MONTH }) {
+    const [res] = calculatePayroll([EMP], logs, txs, SHIFTS, CONFIG, [], month, templates);
     return res;
 }
 const dayOf = (res, date) => res.dailyDetails.filter(d => d.date === date);
@@ -40,6 +40,77 @@ test('normal day: on time, daily rate, no OT under 60 min', () => {
     assert.equal(day.ot, 0);
     assert.equal(res.workDays, 1);
     assert.equal(res.totalSalary, 400);
+});
+
+// The early check-in rule applies from 2026-12-01 (November was paid under the old rule).
+const DEC = '2026-12';
+
+test('checking in early earns no OT: 33 min early + 29 min late is not an OT hour', () => {
+    const d = '2026-12-03';
+    const res = run({
+        month: DEC,
+        txs: [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        logs: [punch(d, '09:27', 'check_in'), punch(d, '18:29', 'check_out')]
+    });
+    const [day] = dayOf(res, d);
+    assert.equal(day.in, '09:27');      // the real punch is still shown
+    assert.equal(day.status, 'NORMAL');
+    assert.equal(day.wage, 400);
+    assert.equal(day.regular_hours, 8);
+    assert.equal(day.ot, 0);
+    assert.equal(res.totalOTPay, 0);
+});
+
+test('OT counts only time after the shift: early check-in adds nothing to it', () => {
+    const d = '2026-12-04';
+    const res = run({
+        month: DEC,
+        txs: [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        logs: [punch(d, '09:00', 'check_in'), punch(d, '19:05', 'check_out')]
+    });
+    const [day] = dayOf(res, d);
+    assert.equal(day.ot_hours, 65 / 60); // 18:00–19:05, not 09:00–10:00 as well
+    assert.equal(day.ot, 54.17);
+});
+
+test('leaving early is not made up by checking in early (hourly pay)', () => {
+    const d = '2026-12-05';
+    const hourly = { ...EMP, shift_rates: { wage_type: 'hourly', hourly_rate: 50 } };
+    const [res] = calculatePayroll(
+        [hourly],
+        [punch(d, '09:30', 'check_in'), punch(d, '17:30', 'check_out')],
+        [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        SHIFTS, CONFIG, [], DEC, []
+    );
+    const [day] = dayOf(res, d);
+    assert.equal(day.regular_hours, 7.5); // 10:00–17:30
+    assert.equal(day.wage, 375);
+});
+
+test('a scheduled OT slot before the shift is still paid as OT', () => {
+    const d = '2026-12-08';
+    const res = run({
+        month: DEC,
+        txs: [
+            row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' }),
+            row(d, { slot_type: 'OVERTIME', shift_id: null, custom_start_time: '08:00', custom_end_time: '10:00' })
+        ],
+        logs: [punch(d, '07:45', 'check_in'), punch(d, '18:00', 'check_out')]
+    });
+    const [day] = dayOf(res, d);
+    assert.equal(day.ot_hours, 2);       // 08:00–10:00; the 15 min before it is not counted
+    assert.equal(day.ot, 100);
+    assert.equal(day.wage, 400);
+});
+
+test('before 2026-12-01 the old rule stands: early check-in still counts toward OT', () => {
+    const d = '2026-11-12';
+    const res = run({
+        txs: [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        logs: [punch(d, '09:27', 'check_in'), punch(d, '18:29', 'check_out')]
+    });
+    const [day] = dayOf(res, d);
+    assert.equal(day.ot, 51.67); // 33 min early + 29 min late = 62 min, as paid in November
 });
 
 test('split day: MAIN + SPLIT share one set of punches, the scheduled break is unpaid', () => {

@@ -10,6 +10,9 @@ import { effectiveDaySlots, templateRowFor } from "./shiftCatalog.js";
  * - Time away mid-day (check out, then back in) is not paid; the first 60 min per day
  *   are exempt (meal break). Scheduled breaks between split slots are never paid.
  * - Forgot to check out: paid up to the scheduled end, no OT, flagged, counts as incomplete.
+ * - Checking in before the first scheduled slot is not work time: no pay and no OT for it
+ *   (accountant's rule, 2026-12-03: coming in early is what the diligence allowance is for).
+ *   Applies from EARLY_CHECKIN_UNPAID_FROM; earlier days keep the figures already paid.
  * - OT = minutes worked beyond the scheduled minutes, counted in blocks of 60+ min,
  *   at one shop-wide rate (payroll_config.ot_rate).
  * - Off-day / unscheduled work: hourly, OT after 8 h.
@@ -24,6 +27,7 @@ import { effectiveDaySlots, templateRowFor } from "./shiftCatalog.js";
 const TZ = '+07:00';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MEAL_EXEMPT_MINS = 60;
+const EARLY_CHECKIN_UNPAID_FROM = '2026-12-01'; // first day the early check-in rule applies (owner, 2026-12-04)
 
 const at = (dateStr, hhmm) => new Date(`${dateStr}T${String(hhmm || '00:00').slice(0, 5)}:00${TZ}`);
 const bkkDateStr = (d) => new Date(d).toLocaleDateString('sv-SE', { timeZone: 'Asia/Bangkok' });
@@ -296,11 +300,17 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
                     // Scheduled breaks between split slots are never paid, checked out or not
                     const gaps = [];
                     for (let k = 1; k < base.length; k++) if (base[k].start > base[k - 1].end) gaps.push({ start: base[k - 1].end, end: base[k].start });
-                    const aw = awayAfterExemption(p.away, base, gaps);
-                    const present = { start: p.checkIn, end: effectiveOut };
+                    // Work time starts at the first scheduled slot (an OT slot counts), not at an early check-in
+                    const firstSlotStart = workSlots[0].start;
+                    const paidFrom = dateStr >= EARLY_CHECKIN_UNPAID_FROM && p.checkIn < firstSlotStart ? firstSlotStart : p.checkIn;
+                    const away = p.away
+                        .map(a => ({ start: a.start < paidFrom ? paidFrom : a.start, end: a.end }))
+                        .filter(a => a.end > a.start);
+                    const aw = awayAfterExemption(away, base, gaps);
+                    const present = { start: paidFrom, end: effectiveOut };
                     const breakMins = gaps.reduce((s, g) => s + overlapMins(g, present), 0);
 
-                    const actualMins = Math.max(0, minsBetween(p.checkIn, effectiveOut) - breakMins - aw.counted);
+                    const actualMins = Math.max(0, minsBetween(paidFrom, effectiveOut) - breakMins - aw.counted);
 
                     let lateMins = 0;
                     if (p.checkIn > schedStart) {
