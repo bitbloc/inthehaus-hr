@@ -556,32 +556,6 @@ export default function AdminRosterPage() {
         shiftMap
     });
 
-    const copyDayFrom = async (i) => {
-        if (i === 0 || !weekReady) return;
-        const fromStr = dateStrs[i - 1];
-        const toStr = dateStrs[i];
-        const candidates = visibleEmployees
-            .filter(e => !isSuspended(e))
-            .map(e => ({ e, rows: copyRowsFor(e.id, fromStr, toStr) }))
-            .filter(x => x.rows.length > 0);
-        const plans = candidates.filter(x => (txIndex.get(cellKey(x.e.id, toStr)) || EMPTY).length === 0);
-        const skipped = candidates.length - plans.length;
-        if (plans.length === 0) {
-            showToast(skipped > 0 ? `วัน${DAYS_TITLE[i]}มีกะครบแล้ว ไม่ได้คัดลอก` : `วัน${DAYS_TITLE[i - 1]}ยังไม่มีกะให้คัดลอก`, 'info');
-            return;
-        }
-        if (!confirm(`คัดลอกกะวัน${DAYS_TITLE[i - 1]} ไปวัน${DAYS_TITLE[i]} ให้ ${plans.length} คน?${skipped > 0 ? `\n(ข้าม ${skipped} คนที่มีกะวัน${DAYS_TITLE[i]}อยู่แล้ว)` : ''}`)) return;
-        setBusy('copyDay');
-        try {
-            await saveCells(
-                plans.map(x => ({ employee_id: x.e.id, date: toStr, transactions: x.rows })),
-                { successMessage: `คัดลอกกะวัน${DAYS_TITLE[i - 1]} ไปวัน${DAYS_TITLE[i]} แล้ว ${plans.length} คน` }
-            );
-        } finally {
-            if (mountedRef.current) setBusy(null);
-        }
-    };
-
     const copyLastWeek = async () => {
         if (!weekReady) return;
         if (!confirm('คัดลอกตารางจากสัปดาห์ก่อนมาใส่สัปดาห์นี้?\n• วันที่สัปดาห์ก่อนมีกะ จะแทนที่กะของวันเดียวกันในสัปดาห์นี้\n• ช่องที่มีใบลาอนุมัติแล้วในสัปดาห์นี้จะไม่ถูกเขียนทับ\n• วันหยุดที่มาจากใบลาของสัปดาห์ก่อนจะไม่ถูกคัดลอก')) return;
@@ -1309,27 +1283,16 @@ export default function AdminRosterPage() {
                             <table aria-busy={weekLoading} className={`w-full text-left border-collapse transition-opacity duration-150 ${weekLoading ? 'opacity-60' : ''}`}>
                                 <thead className="border-b border-charcoal">
                                     <tr>
-                                        <th className="px-4 py-3 min-w-[168px] sticky left-0 bg-cream z-20 border-r border-charcoal text-sm font-semibold text-neutral align-bottom">
+                                        <th className="px-4 py-3 min-w-[168px] sticky left-0 bg-cream z-20 border-r border-charcoal text-sm font-semibold text-neutral align-middle">
                                             พนักงาน
                                         </th>
                                         {dates.map((date, i) => {
                                             const isToday = dateStrs[i] === todayStr;
                                             return (
-                                                <th key={dateStrs[i]} className={`px-3 py-3 text-center min-w-[136px] border-l border-rule align-bottom ${isToday ? 'bg-charcoal text-cream' : 'bg-cream'}`}>
-                                                    <div className={`text-sm font-semibold ${isToday ? 'text-cream' : 'text-charcoal'}`}>{DAYS_TITLE[i]}</div>
-                                                    <div className={`font-num text-base ${isToday ? 'text-cream' : 'text-charcoal'}`}>{format(date, 'dd/MM')}</div>
-                                                    <div className={`text-xs ${isToday ? 'text-dark-muted' : 'text-neutral'}`}>เข้างาน <span className="font-num">{onDutyCounts[i] || 0}</span> คน</div>
-                                                    {i > 0 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => copyDayFrom(i)}
-                                                            disabled={!!busy || !weekReady}
-                                                            className={`mt-1 min-h-12 px-2 text-xs font-normal underline underline-offset-4 disabled:opacity-50 ${isToday ? 'text-cream' : 'text-plum'}`}
-                                                            title={`คัดลอกกะทุกคนจากวัน${DAYS_TITLE[i - 1]} มาใส่ช่องที่ยังว่าง`}
-                                                        >
-                                                            เหมือนวัน{DAYS_TITLE[i - 1]}
-                                                        </button>
-                                                    )}
+                                                <th key={dateStrs[i]} className={`px-3 py-3 text-center min-w-[136px] border-l border-rule align-middle ${isToday ? 'bg-charcoal text-cream' : 'bg-cream'}`}>
+                                                    <div className={`text-sm font-semibold leading-tight ${isToday ? 'text-cream' : 'text-charcoal'}`}>{DAYS_TITLE[i]}</div>
+                                                    <div className={`font-num text-lg leading-tight ${isToday ? 'text-cream' : 'text-charcoal'}`}>{format(date, 'dd/MM')}</div>
+                                                    <div className={`mt-1 text-xs font-normal ${isToday ? 'text-dark-muted' : 'text-neutral'}`}>เข้างาน <span className="font-num font-semibold">{onDutyCounts[i] || 0}</span> คน</div>
                                                 </th>
                                             );
                                         })}
