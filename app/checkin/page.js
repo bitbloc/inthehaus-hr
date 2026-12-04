@@ -22,6 +22,12 @@ function cn(...inputs) {
 import WeatherCard from "./components/WeatherCard";
 import QRScannerModal from "./components/QRScannerModal";
 import KpiGate, { deadlineText } from "./components/KpiGate";
+import MyPunchLog from "./components/MyPunchLog";
+import PunchOutcomeDialog from "./components/PunchOutcomeDialog";
+import { findSavedPunch, photoState } from "../../utils/punchProof";
+
+// A punch that has not answered by now is treated as "answer lost" and checked with the database.
+const PUNCH_TIMEOUT_MS = 45000;
 import { sfx } from "../../utils/soundEffects";
 import {
   effectiveDaySlots,
@@ -73,6 +79,12 @@ export default function CheckIn() {
   const [selectedMood, setSelectedMood] = useState(null);
   const [waterSipped, setWaterSipped] = useState(false);
   const [hasNewMeeting, setHasNewMeeting] = useState(false);
+
+  // Proof that a punch is stored: the staff's own rows as read back from the database,
+  // and what to show when a punch did not end in the confirmation sheet.
+  const [myLog, setMyLog] = useState({ logs: null, today: null, checkedAt: null, loading: false, error: false });
+  const [punchOutcome, setPunchOutcome] = useState(null); // { kind, intendedAction, message }
+  const pendingPunchRef = useRef(null);                   // { photoBase64, intendedAction, beforeId }
 
   // Monthly team survey (แบบวัดผลประจำเดือน): status card + gate before the punch photo.
   const [kpiStatus, setKpiStatus] = useState(null); // { required, done, overdue, daysLeft, deadline, survey }
@@ -473,6 +485,23 @@ export default function CheckIn() {
     } catch (e) { console.error(e); }
   };
 
+  // The staff's own records, read back from the database (never from this phone's memory).
+  const fetchMyLog = async (userId = profile?.userId) => {
+    if (!userId) return null;
+    setMyLog((s) => ({ ...s, loading: true }));
+    try {
+      const res = await fetch(`/api/checkins/mine?userId=${encodeURIComponent(userId)}`, { cache: 'no-store' });
+      const json = await res.json();
+      if (!json?.success) throw new Error(json?.error || 'read failed');
+      setMyLog({ logs: json.logs || [], today: json.serverDate, checkedAt: json.serverClock, loading: false, error: false });
+      return json;
+    } catch (e) {
+      console.warn("fetchMyLog failed:", e);
+      setMyLog((s) => ({ ...s, loading: false, error: true }));
+      return null;
+    }
+  };
+
   const fetchUserStatus = async (userId, userProfile = null) => {
     // Check user existence regardless of active status (support both line_user_id and line_bot_id)
     const { data: emp } = await supabase
@@ -502,6 +531,7 @@ export default function CheckIn() {
 
     setEmployeeData(emp);
     fetchDashboardData(emp.id);
+    fetchMyLog(userId);
 
     const isEmpOwner = (emp.position || '').toLowerCase().includes('owner') || (emp.position || '').toLowerCase().includes('ceo');
 
@@ -803,7 +833,84 @@ export default function CheckIn() {
     });
   };
 
-  const executePunch = async ({ photoBase64 = null }) => {
+  // The confirmation sheet. Only ever opened with a row the server stored or read back.
+  const showSaved = (json, intendedAction) => {
+    setShowCamera(false);
+    setPunchOutcome(null);
+    pendingPunchRef.current = null;
+
+    const actualAction = json.action || intendedAction;
+    setLastAction(actualAction);
+    setLastCheckInTime(actualAction === 'check_in' ? new Date(json.timestamp) : null);
+
+    // Audio & Haptic celebration
+    sfx.playSuccessChime();
+    sfx.triggerHaptic([25, 50, 25]);
+
+    setPunchFeedback({
+      ...(json.punchResult || {}),
+      logId: json.logId,
+      action: actualAction,
+      timestamp: json.timestamp,
+      duration: json.duration,
+      employee: json.employee || employeeData,
+      record: json.record || null,
+      photo: json.photo || null,
+      alreadySaved: Boolean(json.alreadySaved),
+      confirmedLater: Boolean(json.confirmedLater)
+    });
+    setSelectedMood(null);
+    setWaterSipped(false);
+    setShowPunchModal(true);
+
+    fetchRecents();
+    fetchUserStatus(profile.userId);
+  };
+
+  // The punch got no clear answer (signal dropped, timeout, server error). It may or may
+  // not be stored, so ask the database before telling the staff anything.
+  const confirmLostPunch = async (reason) => {
+    const pending = pendingPunchRef.current;
+    if (!pending) return;
+    const { intendedAction } = pending;
+    setShowCamera(false);
+    setPunchOutcome({ kind: 'checking', intendedAction });
+
+    const mine = await fetchMyLog();
+    if (!mine) {
+      setPunchOutcome({ kind: 'unknown', intendedAction, message: reason });
+      return;
+    }
+    const saved = findSavedPunch({
+      logs: mine.logs,
+      intendedAction,
+      serverNow: mine.serverTime,
+      beforeId: pending.beforeId
+    });
+    if (!saved) {
+      setPunchOutcome({ kind: 'not_saved', intendedAction, message: reason });
+      return;
+    }
+    showSaved({
+      action: saved.action,
+      timestamp: saved.timestamp,
+      logId: saved.id,
+      record: saved,
+      photo: photoState({ requested: Boolean(pending.photoBase64), saved: saved.hasPhoto }),
+      confirmedLater: true,
+      duration: null,
+      punchResult: {
+        statusCategory: 'CONFIRMED_LATER',
+        statusLabel: 'บันทึกแล้ว ยืนยันจากระบบ',
+        timeFormatted: saved.time,
+        dateFormatted: saved.date,
+        shiftInfo: null,
+        duration: null
+      }
+    }, intendedAction);
+  };
+
+  const executePunch = async ({ photoBase64 = null, action = null }) => {
     if (!profile?.userId) {
       alert("ไม่พบข้อมูลผู้ใช้ LINE กรุณาเข้าสู่ระบบ LINE ก่อนลงเวลา");
       setIsUploading(false);
@@ -815,82 +922,80 @@ export default function CheckIn() {
     setIsSubmitting(true);
     setIsUploading(true);
 
+    // A retry repeats the action it was first meant to be, whatever the page shows by now.
+    const intendedAction = action || (lastAction === 'check_in' ? 'check_out' : 'check_in');
+    pendingPunchRef.current = { photoBase64, intendedAction, beforeId: myLog.logs?.[0]?.id ?? null };
+
     try {
-      const intendedAction = lastAction === 'check_in' ? 'check_out' : 'check_in';
-      const staffName = employeeData?.nickname ? `${employeeData.name} (${employeeData.nickname})` : (employeeData?.name || profile.displayName);
-      const res = await fetch('/api/checkins/punch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: profile.userId,
-          actionType: intendedAction,
-          latitude: userPosition?.lat,
-          longitude: userPosition?.lon,
-          accuracy: userPosition?.accuracy,
-          qrToken: verifiedQrToken || null,
-          nfcToken: verifiedNfc?.nfcToken || null,
-          nfcStation: verifiedNfc?.nfcStation || null,
-          photoBase64: photoBase64 || null,
-          deviceInfo: {
-            userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-            platform: typeof navigator !== 'undefined' ? navigator.platform : ''
-          }
-        })
-      });
+      let res = null;
+      let json = null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), PUNCH_TIMEOUT_MS);
+      try {
+        res = await fetch('/api/checkins/punch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            userId: profile.userId,
+            actionType: intendedAction,
+            latitude: userPosition?.lat,
+            longitude: userPosition?.lon,
+            accuracy: userPosition?.accuracy,
+            qrToken: verifiedQrToken || null,
+            nfcToken: verifiedNfc?.nfcToken || null,
+            nfcStation: verifiedNfc?.nfcStation || null,
+            photoBase64: photoBase64 || null,
+            deviceInfo: {
+              userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+              platform: typeof navigator !== 'undefined' ? navigator.platform : ''
+            }
+          })
+        });
+        json = await res.json().catch(() => null);
+      } catch (err) {
+        console.error("Punch error:", err);
+      } finally {
+        clearTimeout(timer);
+      }
 
-      const json = await res.json();
+      // No answer, an unreadable answer, or a server error: the row may still be stored.
+      if (!res || !json || (!json.success && res.status >= 500)) {
+        await confirmLostPunch(!res
+          ? 'สัญญาณเน็ตขาดหรือช้าเกินไประหว่างบันทึก'
+          : (json?.error || `ระบบตอบกลับผิดปกติ (${res.status})`));
+        return;
+      }
 
+      // A clear "no" from the server: nothing was stored.
       if (!json.success) {
+        pendingPunchRef.current = null;
+        setShowCamera(false);
         if (json.code === 'KPI_REQUIRED') {
-          setShowCamera(false);
           const k = await fetchKpi(false);
           if (k?.required) {
+            setPunchOutcome(null);
             setKpiStatus(k);
             setKpiGate({ kpi: k, mode: 'gate', intent: intendedAction });
             return;
           }
         }
-        alert(json.error || "เกิดข้อผิดพลาดในการลงเวลา");
+        setPunchOutcome({ kind: 'rejected', intendedAction, message: json.error || "เกิดข้อผิดพลาดในการลงเวลา" });
         return;
       }
 
-      setShowCamera(false);
-
-      const actualAction = json.action || intendedAction;
-      setLastAction(actualAction);
-      if (actualAction === 'check_in') {
-        setLastCheckInTime(new Date(json.timestamp));
-      } else {
-        setLastCheckInTime(null);
-      }
-
-      // Audio & Haptic celebration
-      sfx.playSuccessChime();
-      sfx.triggerHaptic([25, 50, 25]);
-
-      // Show Punch Confirmation / Attendance Status Modal
-      setPunchFeedback({
-        ...(json.punchResult || {}),
-        logId: json.logId,
-        action: actualAction,
-        timestamp: json.timestamp,
-        duration: json.duration,
-        employee: json.employee || employeeData
-      });
-      setSelectedMood(null);
-      setWaterSipped(false);
-      setShowPunchModal(true);
-
-      fetchRecents();
-      fetchUserStatus(profile.userId);
-
-    } catch (err) {
-      console.error("Punch error:", err);
-      alert("ไม่สามารถเชื่อมต่อระบบลงเวลาได้ กรุณาตรวจสอบสัญญาณเน็ต");
+      showSaved(json, intendedAction);
     } finally {
       setIsUploading(false);
       setIsSubmitting(false);
     }
+  };
+
+  const retryPendingPunch = () => {
+    const pending = pendingPunchRef.current;
+    if (!pending) { setPunchOutcome(null); return; }
+    setPunchOutcome({ kind: 'saving', intendedAction: pending.intendedAction });
+    executePunch({ photoBase64: pending.photoBase64, action: pending.intendedAction });
   };
 
   const handleFileChange = async (e) => {
@@ -1022,6 +1127,17 @@ export default function CheckIn() {
 
   const sectionLabel = 'text-sm font-semibold text-neutral';
   const card = 'w-full bg-cream border border-rule';
+
+  const myPunchLogCard = employeeData ? (
+    <MyPunchLog
+      logs={myLog.logs}
+      today={myLog.today}
+      checkedAt={myLog.checkedAt}
+      loading={myLog.loading}
+      error={myLog.error}
+      onRefresh={() => fetchMyLog()}
+    />
+  ) : null;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -1190,6 +1306,7 @@ export default function CheckIn() {
                       >
                         {isSubmitting ? "กำลังบันทึก…" : mainButtonConfig.label}
                       </motion.button>
+                      <div className="mt-4">{myPunchLogCard}</div>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -1222,6 +1339,8 @@ export default function CheckIn() {
                 </span>
                 <span className="font-num text-xs tracking-[0.14em] opacity-70 mt-1">{mainButtonConfig.en}</span>
               </motion.button>
+
+              {myPunchLogCard}
 
               {kpiStatus && (kpiStatus.done || kpiStatus.required) && (
                 kpiStatus.done ? (
@@ -1640,11 +1759,13 @@ export default function CheckIn() {
                 className="w-full max-w-sm aspect-square bg-paper-2 hover:bg-paper-3 border border-charcoal flex flex-col items-center justify-center gap-2 transition-colors duration-150"
               >
                 <span className="text-xl font-semibold text-charcoal">
-                  {isUploading ? 'กำลังอัปโหลด…' : 'แตะเพื่อถ่ายรูป'}
+                  {isUploading ? 'กำลังบันทึกเข้าระบบ…' : 'แตะเพื่อถ่ายรูป'}
                 </span>
-                <span className="font-num text-xs text-neutral tracking-[0.12em]">{isUploading ? 'UPLOADING' : 'TAP TO TAKE PHOTO'}</span>
+                <span className="font-num text-xs text-neutral tracking-[0.12em]">{isUploading ? 'SAVING' : 'TAP TO TAKE PHOTO'}</span>
               </button>
-              <p className="mt-6 text-base text-subtle text-center max-w-xs">ถ่ายรูปตัวเองให้ชัด ภายในพื้นที่ร้าน</p>
+              <p className="mt-6 text-base text-subtle text-center max-w-xs" aria-live="polite">
+                {isUploading ? 'อย่าเพิ่งปิดหน้านี้ จนกว่าจะขึ้นว่าบันทึกแล้ว' : 'ถ่ายรูปตัวเองให้ชัด ภายในพื้นที่ร้าน'}
+              </p>
               <input type="file" accept="image/*" capture="user" ref={fileInputRef} onChange={handleFileChange} className="hidden" />
             </div>
           </motion.div>
@@ -1682,6 +1803,29 @@ export default function CheckIn() {
                 </h3>
               </div>
 
+              {/* Proof: the row the database stored. Without it this sheet is never opened. */}
+              <div className="px-4 py-3 border-b border-rule">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-base font-semibold text-charcoal">ข้อมูลเข้าระบบแล้ว</p>
+                  <span className="text-sm font-semibold text-charcoal border border-charcoal px-2 py-1 shrink-0">บันทึกแล้ว</span>
+                </div>
+                <p className="text-sm text-neutral mt-1">
+                  เลขที่บันทึก <span className="font-num">#{punchFeedback.record?.id ?? punchFeedback.logId}</span>
+                  {punchFeedback.record?.date && <> · <span className="font-num">{punchFeedback.record.date.split('-').reverse().join('/')}</span></>}
+                </p>
+                <p className={cn("text-sm mt-1", punchFeedback.photo === 'failed' ? "text-error font-semibold" : "text-neutral")}>
+                  {punchFeedback.photo === 'saved' && 'รูปถ่าย: บันทึกแล้ว'}
+                  {punchFeedback.photo === 'failed' && 'รูปถ่าย: อัปโหลดไม่สำเร็จ เวลาบันทึกแล้ว แจ้งผู้จัดการว่ารูปไม่เข้า'}
+                  {punchFeedback.photo === 'none' && 'รูปถ่าย: ไม่มี'}
+                </p>
+                {punchFeedback.alreadySaved && (
+                  <p className="text-sm text-plum mt-1">รายการนี้บันทึกไว้แล้วก่อนหน้านี้ ระบบไม่บันทึกซ้ำ</p>
+                )}
+                {punchFeedback.confirmedLater && (
+                  <p className="text-sm text-plum mt-1">สัญญาณขาดระหว่างบันทึก ตรวจกับระบบแล้วพบว่าบันทึกเข้าเรียบร้อย</p>
+                )}
+              </div>
+
               <div className="px-4 py-3 border-b border-rule flex items-center justify-between gap-3">
                 <span className={sectionLabel}>สถานะ</span>
                 <span className={cn(
@@ -1698,14 +1842,14 @@ export default function CheckIn() {
                 <div className="px-4 py-3">
                   <p className={sectionLabel}>เวลาบันทึก</p>
                   <p className="font-num text-2xl text-charcoal mt-1">
-                    {punchFeedback.timeFormatted || format(new Date(), 'HH:mm')}
+                    {punchFeedback.record?.time || punchFeedback.timeFormatted || '—'}
                   </p>
                 </div>
                 <div className="px-4 py-3 min-w-0">
                   <p className={sectionLabel}>{punchFeedback.action === 'check_in' ? 'กะการทำงาน' : 'รวมเวลาทำงาน'}</p>
                   <p className={cn("text-charcoal mt-1 truncate", punchFeedback.action === 'check_in' ? (punchFeedback.shiftInfo?.startTime ? "font-num text-lg" : "text-base font-semibold") : "font-num text-2xl")}>
                     {punchFeedback.action === 'check_in'
-                      ? (punchFeedback.shiftInfo?.startTime ? `${punchFeedback.shiftInfo.startTime}–${punchFeedback.shiftInfo.endTime || ''}` : (punchFeedback.shiftInfo?.name || 'กะประจำ'))
+                      ? (punchFeedback.shiftInfo?.startTime ? `${punchFeedback.shiftInfo.startTime}–${punchFeedback.shiftInfo.endTime || ''}` : (punchFeedback.shiftInfo?.name || ((punchFeedback.alreadySaved || punchFeedback.confirmedLater) ? '—' : 'กะประจำ')))
                       : (punchFeedback.duration ? `${punchFeedback.duration.hours}:${String(punchFeedback.duration.minutes).padStart(2, '0')}` : 'เสร็จสิ้น')}
                   </p>
                   {punchFeedback.action !== 'check_in' && punchFeedback.duration && (
@@ -1784,6 +1928,14 @@ export default function CheckIn() {
           </div>
         )}
       </AnimatePresence>
+
+      <PunchOutcomeDialog
+        outcome={punchOutcome}
+        busy={isSubmitting || myLog.loading}
+        onRetry={retryPendingPunch}
+        onRecheck={() => confirmLostPunch(punchOutcome?.message)}
+        onClose={() => { pendingPunchRef.current = null; setPunchOutcome(null); }}
+      />
     </div>
     </MotionConfig>
   );

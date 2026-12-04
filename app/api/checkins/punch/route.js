@@ -11,6 +11,7 @@ import {
   templateRowFor
 } from '../../../../utils/shiftCatalog';
 import { slotForCheckIn } from '../../../../utils/shiftStatus';
+import { isDuplicatePunch, photoState, toPunchRecord } from '../../../../utils/punchProof';
 
 // Shop Coordinates (In The Haus Nakhon Phanom)
 const SHOP_LAT = 17.39009845004315;
@@ -115,7 +116,7 @@ export async function POST(request) {
     // IMPORTANT: attendance_logs has (id, employee_id, action_type, timestamp) - NO created_at column!
     const { data: lastLog, error: lastLogErr } = await supabase
       .from('attendance_logs')
-      .select('id, action_type, timestamp')
+      .select('id, action_type, timestamp, photo_url, verification_method')
       .eq('employee_id', employee.id)
       .order('timestamp', { ascending: false })
       .limit(1)
@@ -166,6 +167,43 @@ export async function POST(request) {
         const minutes = totalMinutes % 60;
         duration = { hours, minutes, totalMinutes };
       }
+    }
+
+    // 3a. Retry guard. The phone repeats a punch when it never got the answer to the
+    // first one (dropped signal, timeout). That first punch is already stored, so
+    // answer with it instead of writing the same action twice.
+    if (isDuplicatePunch(lastLog, action, serverNow)) {
+      const record = toPunchRecord(lastLog);
+      return NextResponse.json({
+        success: true,
+        alreadySaved: true,
+        action,
+        timestamp: lastLog.timestamp,
+        verificationMethod: lastLog.verification_method || verificationMethod,
+        nfcStation: verifiedNfcStation,
+        duration: null,
+        record,
+        photo: photoState({ requested: false, saved: record.hasPhoto }),
+        punchResult: {
+          action,
+          statusCategory: 'ALREADY_SAVED',
+          statusLabel: 'บันทึกไว้แล้ว ไม่บันทึกซ้ำ',
+          isLate: false,
+          lateMinutes: 0,
+          timeFormatted: record.time,
+          dateFormatted: record.date,
+          shiftInfo: null,
+          duration: null
+        },
+        employee: {
+          id: employee.id,
+          name: employee.name,
+          nickname: employee.nickname,
+          position: employee.position,
+          photo_url: employee.photo_url
+        },
+        logId: lastLog.id
+      });
     }
 
     // 3b. Monthly team KPI: after the skip window, check-in waits until it is done.
@@ -337,13 +375,23 @@ export async function POST(request) {
       throw insertErr;
     }
 
+    // 7. Proof for the phone: the row as the database returned it after the insert.
+    // No row back means we cannot say it is stored, so this is not a success.
+    const record = toPunchRecord(insertedLog);
+    if (!record?.id) {
+      throw new Error('บันทึกเวลาแล้วแต่ระบบไม่ได้ยืนยันกลับมา');
+    }
+
     return NextResponse.json({
       success: true,
+      alreadySaved: false,
       action,
-      timestamp: serverTimestamp,
+      timestamp: insertedLog.timestamp || serverTimestamp,
       verificationMethod,
       nfcStation: verifiedNfcStation,
       duration,
+      record,
+      photo: photoState({ requested: Boolean(photoBase64), saved: record.hasPhoto }),
       punchResult: {
         action,
         statusCategory, // 'ON_TIME' | 'LATE' | 'OFF_DAY' | 'NO_SHIFT' | 'CHECKED_OUT'
