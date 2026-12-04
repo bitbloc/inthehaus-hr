@@ -232,15 +232,20 @@ export function areTransactionRefsCompatible(refA, refB) {
   if (!a || !b) return true;
   if (a === b || a.includes(b) || b.includes(a)) return true;
 
-  // Compute Hamming/edit distance for same-length strings
+  // Edit distance, not position-by-position: OCR on a phone-screen photo often drops or
+  // adds one character (owner report 2026-12-04: "016338130743APP07457" read as
+  // "01638130743APP07457"), which shifts every later character out of line.
   if (Math.abs(a.length - b.length) > 3) return false;
-  const minLen = Math.min(a.length, b.length);
-  let matches = 0;
-  for (let i = 0; i < minLen; i++) {
-    if (a[i] === b[i]) matches++;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
   }
-  const similarity = matches / Math.max(a.length, b.length);
-  return similarity >= 0.75;
+  const distance = prev[b.length];
+  return distance <= Math.max(2, Math.floor(Math.max(a.length, b.length) * 0.2));
 }
 
 const EXPIRED_API_KEYS = new Set([
