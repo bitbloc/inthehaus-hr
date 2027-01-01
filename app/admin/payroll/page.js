@@ -3,13 +3,14 @@
  * Thai labels, money in DM Mono with 2 decimals, no icons. Works as a list on phone and desktop.
  * Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../../../lib/supabaseClient';
 import { computeMonthlyPayroll } from '../../../utils/payrollSummary';
 import { format } from 'date-fns';
 import { th } from 'date-fns/locale';
 import * as XLSX from 'xlsx';
 import { baht, hrs, awayFmt, WAGE_TH, ADJ_TH, adjReason, shiftText, statusInfo, isException, flagsOf } from '../../../utils/payrollLabels';
+import MonthAmounts from './_components/MonthAmounts';
 
 const toneCls = {
     ok: 'border-rule text-subtle',
@@ -47,13 +48,22 @@ export default function PayrollDashboard() {
         fetchData();
     }, [selectedMonth]);
 
-    async function fetchData() {
-        setLoading(true);
+    // quiet: recalculate with the list still on screen (after an amount is saved).
+    // Returns false when the new figures could not be loaded.
+    const latestLoad = useRef(0);
+    async function fetchData({ quiet = false } = {}) {
+        const load = ++latestLoad.current;
+        if (!quiet) setLoading(true);
         // Same loader as the payroll report and the Haustable summary (utils/payrollSummary.js)
         const { rows, error } = await computeMonthlyPayroll(supabase, selectedMonth);
-        if (error) console.error('Payroll load failed:', error);
-        else setPayrollData(rows);
+        if (load !== latestLoad.current) return true; // a newer load (another month) has taken over
+        if (error) {
+            console.error('Payroll load failed:', error);
+            showToast(quiet ? 'คำนวณยอดใหม่ไม่สำเร็จ รีเฟรชหน้านี้ก่อนโอน' : 'โหลดเงินเดือนไม่สำเร็จ ลองรีเฟรชหน้านี้', 'error');
+            if (!quiet) setPayrollData([]); // never show one month's pay under another month's name
+        } else setPayrollData(rows);
         setLoading(false);
+        return !error;
     }
 
     const shiftMonth = (delta) => {
@@ -121,7 +131,7 @@ export default function PayrollDashboard() {
     };
 
     const handleDeleteDeduction = async (adj) => {
-        if (!confirm(`ลบรายการ "${adj.reason || ADJ_TH[adj.type]}" ${baht(adj.amount)} ?`)) return;
+        if (!confirm(`ลบรายการ "${adjReason(adj) || ADJ_TH[adj.type]}" ${baht(adj.amount)} ?`)) return;
         const { error } = await supabase.from('payroll_deductions').delete().eq('id', adj.id);
         if (error) showToast('ลบไม่สำเร็จ: ' + error.message, 'error');
         else { showToast('ลบรายการแล้ว'); fetchData(); }
@@ -141,7 +151,7 @@ export default function PayrollDashboard() {
             "ค่าแรงฐาน (บาท)": item.totalSalary,
             "ค่าล่วงเวลา OT (บาท)": item.totalOTPay,
             "ค่าตำแหน่ง/เบี้ยเลี้ยง (บาท)": item.monthlyAllowance || 0,
-            "เบี้ยขยัน (บาท)": item.isDiligenceEarned ? item.diligenceAllowance : 0,
+            "เบี้ยขยัน (บาท)": item.diligencePay,
             "โบนัส (บาท)": item.bonusTotal || 0,
             "สวัสดิการรวม (บาท)": item.totalAllowances || 0,
             "หักประกันสังคม (บาท)": item.ssoDeduct || 0,
@@ -324,7 +334,7 @@ export default function PayrollDashboard() {
                                                             ['ค่าแรง', baht(item.totalSalary)],
                                                             [`OT (${item.totalOTHours.toFixed(1)} ชม.)`, baht(item.totalOTPay)],
                                                             item.monthlyAllowance > 0 && ['ค่าตำแหน่ง / เบี้ยเลี้ยง', `+${baht(item.monthlyAllowance)}`],
-                                                            item.diligenceAllowance > 0 && ['เบี้ยขยัน', item.isDiligenceEarned ? `+${baht(item.diligenceAllowance)}` : 'ไม่ได้ (มีสาย/ขาด/ลืมลงเวลา)'],
+                                                            (item.diligencePay > 0 || item.diligenceAllowance > 0) && ['เบี้ยขยัน', item.diligencePay > 0 ? `+${baht(item.diligencePay)}` : item.diligenceManual === 0 ? baht(0) : 'ไม่ได้ (มีสาย/ขาด/ลืมลงเวลา)'],
                                                             item.bonusTotal > 0 && ['โบนัส', `+${baht(item.bonusTotal)}`],
                                                             item.ssoDeduct > 0 && ['ประกันสังคม', `−${baht(item.ssoDeduct)}`],
                                                             item.taxDeduct > 0 && ['ภาษี ณ ที่จ่าย', `−${baht(item.taxDeduct)}`],
@@ -336,7 +346,7 @@ export default function PayrollDashboard() {
                                                         ))}
                                                         {item.adjustments?.filter(a => a.type !== 'bonus').map(a => (
                                                             <div key={a.id} className="px-4 py-2 border-b border-rule flex justify-between items-center gap-3">
-                                                                <dt className="text-subtle min-w-0 truncate">{ADJ_TH[a.type]} · {adjReason(a)}</dt>
+                                                                <dt className="text-subtle min-w-0 truncate">{[ADJ_TH[a.type], adjReason(a)].filter(Boolean).join(' · ')}</dt>
                                                                 <dd className="flex items-center gap-2 shrink-0"><span className="font-num text-charcoal">−{baht(a.amount)}</span>
                                                                     <button type="button" onClick={() => handleDeleteDeduction(a)} className="min-h-10 px-2 text-sm text-error underline underline-offset-4">ลบ</button></dd>
                                                             </div>
@@ -348,11 +358,17 @@ export default function PayrollDashboard() {
                                                                     <button type="button" onClick={() => handleDeleteDeduction(a)} className="min-h-10 px-2 text-sm text-error underline underline-offset-4">ลบ</button></dd>
                                                             </div>
                                                         ))}
+                                                        {item.totalDeduct > item.grossEarnings && (
+                                                            <div className="px-4 py-2 border-b border-rule flex justify-between gap-3 text-plum font-semibold">
+                                                                <dt>หักเกินรายได้ ยังไม่ได้หัก</dt><dd className="font-num text-right">{baht(item.totalDeduct - item.grossEarnings)}</dd>
+                                                            </div>
+                                                        )}
                                                         <div className="px-4 py-3 bg-charcoal text-cream flex justify-between gap-3">
                                                             <dt className="font-semibold">ยอดโอนสุทธิ</dt><dd className="font-num text-2xl">{baht(item.netSalary)}</dd>
                                                         </div>
                                                     </dl>
                                                     <div className="flex flex-col gap-2">
+                                                        <MonthAmounts item={item} month={selectedMonth} onSaved={() => fetchData({ quiet: true })} notify={showToast} />
                                                         {item.emp.bank_account ? (
                                                             <button type="button" onClick={() => handleCopyBankInfo(item.emp, item.netSalary)} className="min-h-12 px-4 border border-charcoal bg-cream hover:bg-paper-2 text-left text-base text-charcoal transition-colors duration-150">
                                                                 {copiedBankId === item.emp.id ? 'คัดลอกข้อมูลโอนแล้ว' : <>คัดลอกข้อมูลโอน · {item.emp.bank_name || ''} <span className="font-num">{item.emp.bank_account}</span></>}

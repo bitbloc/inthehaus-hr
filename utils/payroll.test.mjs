@@ -21,8 +21,8 @@ let logId = 0;
 const punch = (date, hhmm, type) => ({ id: ++logId, employee_id: EMP.id, action_type: type, timestamp: ts(date, hhmm) });
 const row = (date, extra) => ({ employee_id: EMP.id, date, slot_type: 'MAIN', is_off: false, status: 'PUBLISHED', ...extra });
 
-function run({ txs = [], logs = [], templates = [], month = MONTH }) {
-    const [res] = calculatePayroll([EMP], logs, txs, SHIFTS, CONFIG, [], month, templates);
+function run({ txs = [], logs = [], templates = [], month = MONTH, deductions = [], emp = EMP }) {
+    const [res] = calculatePayroll([emp], logs, txs, SHIFTS, CONFIG, deductions, month, templates);
     return res;
 }
 const dayOf = (res, date) => res.dailyDetails.filter(d => d.date === date);
@@ -288,4 +288,41 @@ test('a check-out after 05:00 the next morning is too late to close the day', ()
         logs: [punch(d, '10:00', 'check_in'), punch('2026-11-06', '05:10', 'check_out')]
     });
     assert.equal(dayOf(res, d)[0].status, 'MISSED CHECK-OUT');
+});
+
+// --- เบี้ยขยัน and เบิกล่วงหน้า typed on the payroll page (2027-01-01) ---
+const adj = (reason, amount, extra) => ({ id: ++logId, employee_id: EMP.id, month: MONTH, is_percentage: false, reason, amount, ...extra });
+const oneDay = (late = false) => ({
+    txs: [row('2026-11-03', { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+    logs: [punch('2026-11-03', late ? '10:30' : '09:55', 'check_in'), punch('2026-11-03', '18:05', 'check_out')]
+});
+const EMP_AUTO = { ...EMP, shift_rates: { ...EMP.shift_rates, diligence_allowance: 1000 } };
+
+test('typed diligence is added and a typed advance is deducted', () => {
+    const res = run({ ...oneDay(), deductions: [adj('[เบี้ยขยัน]', 500), adj('[เบิกล่วงหน้า]', 300)] });
+    assert.equal(res.diligencePay, 500);
+    assert.equal(res.grossEarnings, 900);
+    assert.equal(res.customDeduct, 300);
+    assert.equal(res.netSalary, 600);
+    assert.deepEqual(res.adjustments.map(a => a.type), ['advance']); // diligence is pay, not a deduction line
+});
+
+test('typed diligence replaces the automatic one, it does not add to it; 0 switches it off', () => {
+    assert.equal(run({ ...oneDay(), emp: EMP_AUTO }).netSalary, 1400);
+    assert.equal(run({ ...oneDay(), emp: EMP_AUTO, deductions: [adj('[เบี้ยขยัน]', 500)] }).netSalary, 900);
+    assert.equal(run({ ...oneDay(), emp: EMP_AUTO, deductions: [adj('[เบี้ยขยัน]', 0)] }).netSalary, 400);
+});
+
+test('typed diligence is paid even in a month with a late day', () => {
+    assert.equal(run({ ...oneDay(true), emp: EMP_AUTO }).diligencePay, 0);
+    assert.equal(run({ ...oneDay(true), emp: EMP_AUTO, deductions: [adj('[เบี้ยขยัน]', 500)] }).diligencePay, 500);
+});
+
+test('pay stays pay when the `type` column is added later and filled with deduction', () => {
+    const res = run({ ...oneDay(), deductions: [adj('[เบี้ยขยัน]', 500, { type: 'deduction' }), adj('[โบนัส] ยอดขาย', 200, { type: 'deduction' })] });
+    assert.equal(res.netSalary, 1100);
+});
+
+test('amounts of another month are not used', () => {
+    assert.equal(run({ ...oneDay(), deductions: [adj('[เบี้ยขยัน]', 500, { month: '2026-10' })] }).netSalary, 400);
 });
