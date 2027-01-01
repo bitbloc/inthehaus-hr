@@ -215,3 +215,77 @@ test('forgot to check out: paid to the scheduled end, no OT, flagged incomplete'
     assert.equal(day.ot, 0);
     assert.equal(res.incompleteCount, 1);
 });
+
+// New Year's Eve 2026: a 10:00-18:00 shift closed at 00:32 was read as "forgot to check out".
+test('check-out after midnight closes a day shift: OT is paid, nothing is flagged', () => {
+    const d = '2026-12-31';
+    const res = run({
+        month: '2026-12',
+        txs: [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        logs: [punch(d, '09:29', 'check_in'), punch('2027-01-01', '00:32', 'check_out')]
+    });
+    const [day] = dayOf(res, d);
+    assert.equal(day.status, 'NORMAL');
+    assert.equal(day.out, '00:32');
+    assert.equal(day.wage, 400);
+    assert.equal(day.ot, 326.67); // 18:00-00:32 = 6 h 32 min x 50
+    assert.equal(res.incompleteCount, 0);
+});
+
+test('a check-out used by the night before is not counted again the next day', () => {
+    const txs = ['2026-11-05', '2026-11-06'].map(d => row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' }));
+    const res = run({
+        txs,
+        logs: [
+            punch('2026-11-05', '10:00', 'check_in'), punch('2026-11-06', '00:32', 'check_out'),
+            punch('2026-11-06', '10:00', 'check_in'), punch('2026-11-06', '18:00', 'check_out')
+        ]
+    });
+    assert.equal(dayOf(res, '2026-11-05')[0].out, '00:32');
+    const [next] = dayOf(res, '2026-11-06');
+    assert.equal(next.in, '10:00');
+    assert.equal(next.out, '18:00');
+    assert.equal(next.ot, 0);
+});
+
+test('an early check-in for the next day is never taken by the day before', () => {
+    const res = run({
+        txs: [
+            row('2026-11-05', { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' }),
+            row('2026-11-06', { shift_id: 1, custom_start_time: '06:00', custom_end_time: '14:00' })
+        ],
+        logs: [
+            punch('2026-11-05', '10:00', 'check_in'), punch('2026-11-05', '18:00', 'check_out'),
+            punch('2026-11-06', '04:50', 'check_in'), punch('2026-11-06', '14:00', 'check_out')
+        ]
+    });
+    const [first] = dayOf(res, '2026-11-05');
+    assert.equal(first.status, 'NORMAL');
+    assert.equal(first.out, '18:00');
+    assert.equal(dayOf(res, '2026-11-06')[0].in, '04:50');
+});
+
+test('forgot to check out, then an early shift the next day: still flagged, punches stay apart', () => {
+    const res = run({
+        txs: [
+            row('2026-11-05', { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' }),
+            row('2026-11-06', { shift_id: 1, custom_start_time: '06:00', custom_end_time: '14:00' })
+        ],
+        logs: [
+            punch('2026-11-05', '10:00', 'check_in'),
+            punch('2026-11-06', '04:50', 'check_in'), punch('2026-11-06', '14:00', 'check_out')
+        ]
+    });
+    assert.equal(dayOf(res, '2026-11-05')[0].status, 'MISSED CHECK-OUT');
+    assert.equal(dayOf(res, '2026-11-06')[0].in, '04:50');
+    assert.equal(dayOf(res, '2026-11-06')[0].out, '14:00');
+});
+
+test('a check-out after 05:00 the next morning is too late to close the day', () => {
+    const d = '2026-11-05';
+    const res = run({
+        txs: [row(d, { shift_id: 1, custom_start_time: '10:00', custom_end_time: '18:00' })],
+        logs: [punch(d, '10:00', 'check_in'), punch('2026-11-06', '05:10', 'check_out')]
+    });
+    assert.equal(dayOf(res, d)[0].status, 'MISSED CHECK-OUT');
+});

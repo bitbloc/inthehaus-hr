@@ -7,6 +7,8 @@ import { effectiveDaySlots, templateRowFor } from "./shiftCatalog.js";
  * - One day = one unit. All slots of a day share one set of punches (no double counting).
  * - Punches are looked for from 4 h before the first slot to 6 h after the last one
  *   (days with no schedule: 05:00 to 05:00 next day), and a punch is used by one day only.
+ *   A day still open after that is closed by a check-out up to 05:00 the next morning
+ *   (owner, 2027-01-01: a 10:00-18:00 shift that ended at 00:32 lost its OT).
  * - Time away mid-day (check out, then back in) is not paid; the first 60 min per day
  *   are exempt (meal break). Scheduled breaks between split slots are never paid.
  * - Forgot to check out: paid up to the scheduled end, no OT, flagged, counts as incomplete.
@@ -61,9 +63,17 @@ const slotRange = (dateStr, startHHMM, endHHMM) => {
  * and the ones taken here are marked used.
  * Returns first check-in, final check-out (null when the day ends checked in),
  * and the away intervals (check-out → next check-in).
+ *
+ * lateOutEnd: when the window ends with nobody checked out, the very next punch still closes
+ * the day if it is a check-out no later than this. Check-ins after winEnd are never taken,
+ * so an early start the next day stays with its own day.
  */
-function takeDayPunches(punches, used, winStart, winEnd) {
+function takeDayPunches(punches, used, winStart, winEnd, lateOutEnd = winEnd) {
     const inWin = punches.filter(p => !used.has(p.key) && p.t >= winStart && p.t <= winEnd);
+    if (inWin.length === 0 || inWin[inWin.length - 1].type === 'check_in') {
+        const next = punches.find(p => !used.has(p.key) && p.t > winEnd);
+        if (next && next.type === 'check_out' && next.t <= lateOutEnd) inWin.push(next);
+    }
     const firstIn = inWin.findIndex(p => p.type === 'check_in');
     if (firstIn === -1) {
         const outs = inWin.filter(p => p.type === 'check_out');
@@ -268,11 +278,12 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
                 const schedMins = base.reduce((sum, s) => sum + minsBetween(s.start, s.end), 0);
                 const winStart = new Date(workSlots[0].start.getTime() - 4 * 3600000);
                 const winEnd = new Date(Math.max(...workSlots.map(s => s.end.getTime())) + 6 * 3600000);
+                const lateOutEnd = new Date(Math.max(winEnd.getTime(), at(nextDateStr(dateStr), '05:00').getTime()));
                 const label = workSlots.map(s => `${s.st}-${s.en}${s.shift?.name ? ` (${s.shift.name})` : ''}`).join(' + ');
                 const slotType = workSlots.length > 1 ? workSlots.map(s => s.slotType).join('+') : workSlots[0].slotType;
                 const dayBase = { date: dateStr, slot_type: slotType, shift: label, scheduled_in: fmtTime(schedStart), scheduled_out: fmtTime(schedEnd) };
 
-                const p = takeDayPunches(punches, used, winStart, winEnd);
+                const p = takeDayPunches(punches, used, winStart, winEnd, lateOutEnd);
 
                 // Per-shift wage for the scheduled slots; which part is fixed (not hour-based)
                 const slotWage = (s) => {
@@ -283,7 +294,7 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
                     return { pay: Number(rates.daily_rate || rates.morning || rates.evening || 350), fixed: true };
                 };
 
-                if (p.checkIn && !p.checkOut && now < winEnd) {
+                if (p.checkIn && !p.checkOut && now < lateOutEnd) {
                     pushDay({ ...dayBase, in: fmtTime(p.checkIn), status: 'IN PROGRESS' });
                     return;
                 }
