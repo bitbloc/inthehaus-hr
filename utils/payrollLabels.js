@@ -8,8 +8,8 @@ export const awayFmt = (m) => `${Math.floor(m / 60) > 0 ? `${Math.floor(m / 60)}
 export const WAGE_TH = { monthly: 'รายเดือน', daily: 'รายกะ', hourly: 'รายชั่วโมง' };
 export const ADJ_TH = { deduction: 'หักเงิน', advance: 'เบิกล่วงหน้า', bonus: 'โบนัส' };
 
-/** Reason text without the legacy "[โบนัส] / [เบิกล่วงหน้า]" type prefix. */
-export const adjReason = (a) => (a?.reason || '').replace(/^\[(โบนัส|เบิกล่วงหน้า)\]\s*/, '');
+/** Reason text without the "[โบนัส] / [เบิกล่วงหน้า] / [เบี้ยขยัน]" kind in front. */
+export const adjReason = (a) => (a?.reason || '').replace(/^\[(โบนัส|เบิกล่วงหน้า|เบี้ยขยัน)\]\s*/, '');
 
 /** Shift label from the engine ("10:00-18:00 (กะเช้า ☀️)") → "10:00–18:00 (กะเช้า)". */
 export const shiftText = (shift) => {

@@ -41,6 +41,7 @@ async function fetchAllPages(build) {
  *     a night shift on the last day of the previous month ends after midnight, and the
  *     last day's night shift ends on the 1st of the next month (paged: no 1000-row cap)
  *   - employee_schedules (weekly template, Sunday = 0) as weeklySchedules
+ *   - payroll_deductions of the month (required: without it advances would be paid out again)
  *   - payroll_config over PAYROLL_CONFIG_DEFAULTS
  * Returns { inputs, error } where error is the first failed required query (or null).
  */
@@ -65,7 +66,7 @@ export async function loadPayrollInputs(supabase, month) {
         supabase.from('payroll_deductions').select('*').eq('month', month),
         supabase.from('payroll_config').select('*'),
     ]);
-    const failed = [empRes, transRes, logRes].find((r) => r.error || !r.data);
+    const failed = [empRes, transRes, logRes, deductRes].find((r) => r.error || !r.data);
     if (failed) return { inputs: null, error: failed.error || new Error('payroll data missing') };
 
     const payrollConfig = { ...PAYROLL_CONFIG_DEFAULTS };

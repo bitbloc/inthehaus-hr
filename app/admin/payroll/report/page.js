@@ -202,7 +202,7 @@ function PayrollPDFReportContent() {
             ['ค่าแรง', item.totalSalary],
             item.totalOTPay > 0 && [`OT ${item.totalOTHours.toFixed(1)} ชม.`, item.totalOTPay],
             item.monthlyAllowance > 0 && ['ค่าตำแหน่ง / เบี้ยเลี้ยง', item.monthlyAllowance],
-            item.isDiligenceEarned && item.diligenceAllowance > 0 && ['เบี้ยขยัน', item.diligenceAllowance],
+            item.diligencePay > 0 && ['เบี้ยขยัน', item.diligencePay],
             ...(item.adjustments || []).filter(a => a.type === 'bonus').map(a => [`โบนัส${adjReason(a) ? ` · ${adjReason(a)}` : ''}`, a.amount]),
         ].filter(Boolean);
         const ded = [

@@ -1,5 +1,6 @@
 import { differenceInMinutes } from "date-fns";
 import { effectiveDaySlots, templateRowFor } from "./shiftCatalog.js";
+import { adjustmentType } from "./payrollAdjustments.js";
 
 /*
  * Payroll engine (rules confirmed by the owner, 2026-11-25):
@@ -403,12 +404,14 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
         const diligenceAllowance = Number(rates.diligence_allowance || 0);
         const isDiligenceEarned = diligenceAllowance > 0 && workDays > 0 && absentCount === 0 && lateCount === 0 && incompleteCount === 0;
 
-        // Adjustments for this month. Type comes from the `type` column, or from a reason prefix
-        // ("[โบนัส] …", "[เบิกล่วงหน้า] …") saved before that column existed.
-        const adjType = (d) => d.type || ((d.reason || "").startsWith("[โบนัส]") ? "bonus" : (d.reason || "").startsWith("[เบิกล่วงหน้า]") ? "advance" : "deduction");
-        const empAdjustments = (deductionsMap.get(emp.id) || []).map(d => ({ ...d, type: adjType(d) }));
+        // Adjustments for this month. An amount typed for เบี้ยขยัน replaces the automatic one.
+        const monthRows = (deductionsMap.get(emp.id) || []).map(d => ({ ...d, type: adjustmentType(d) }));
+        const empAdjustments = monthRows.filter(d => d.type !== 'diligence');
+        const diligenceRows = monthRows.filter(d => d.type === 'diligence');
+        const diligenceManual = diligenceRows.length ? r2(diligenceRows.reduce((s, d) => s + Number(d.amount || 0), 0)) : null;
+        const diligencePay = diligenceManual ?? (isDiligenceEarned ? diligenceAllowance : 0);
         const bonusTotal = r2(empAdjustments.filter(d => d.type === 'bonus').reduce((s, d) => s + (d.is_percentage ? 0 : parseFloat(d.amount || 0)), 0));
-        const totalAllowances = r2(monthlyAllowance + (isDiligenceEarned ? diligenceAllowance : 0) + bonusTotal);
+        const totalAllowances = r2(monthlyAllowance + diligencePay + bonusTotal);
 
         const grossEarnings = r2(totalSalary + totalOTPay + totalAllowances);
 
@@ -440,6 +443,8 @@ export const calculatePayroll = (employees, logs, transactions, shifts, payrollC
             monthlyAllowance,
             diligenceAllowance,
             isDiligenceEarned,
+            diligenceManual,
+            diligencePay,
             bonusTotal,
             totalAllowances,
             ssoDeduct,
