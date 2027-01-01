@@ -7,6 +7,7 @@ import { th } from "date-fns/locale";
 import { templateDow, templateRowFor, activeShifts, shiftColorClasses, hhmm } from "../../utils/shiftCatalog";
 import { buildLeaveCells } from "../../utils/leaveRoster";
 import { createShiftLookup, describeLogStatus } from "../../utils/shiftStatus";
+import { logsOfMonth, monthLogRange } from "../../utils/monthLogs";
 import { formatDate, formatCurrency, formatTime } from "../../utils/format";
 
 // --- Nendo UI Kit ---
@@ -189,21 +190,22 @@ export default function AdminDashboard() {
 
     const fetchIndividualLogs = async () => {
         if (selectedEmpId === 'ALL') return;
-        const startDate = startOfMonth(parseISO(selectedMonth + "-01")).toISOString();
-        const endDate = endOfMonth(parseISO(selectedMonth + "-01")).toISOString();
-        const { data: logs } = await supabase.from("attendance_logs")
+        // Loads a little past both ends of the month: a shift on its last day may be closed after midnight
+        const { from, to } = monthLogRange(selectedMonth);
+        const { data } = await supabase.from("attendance_logs")
             .select("*, employees(name)")
             .eq("employee_id", selectedEmpId)
-            .gte("timestamp", startDate)
-            .lte("timestamp", endDate)
+            .gte("timestamp", from)
+            .lt("timestamp", to)
             .order("timestamp", { ascending: false });
+        const logs = logsOfMonth(data, selectedMonth);
 
-        dispatch({ type: 'SET_DATA', payload: { individualLogs: logs || [] } });
+        dispatch({ type: 'SET_DATA', payload: { individualLogs: logs } });
 
         // Calcs
         let late = 0, absent = 0;
         const workDaysSet = new Set();
-        logs?.forEach(l => {
+        logs.forEach(l => {
             if (l.action_type === 'absent') absent++;
             else if (l.action_type === 'check_in') {
                 workDaysSet.add(l.timestamp.split('T')[0]);
